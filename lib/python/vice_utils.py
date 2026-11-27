@@ -9,14 +9,14 @@ import sys
 import subprocess
 import shlex
 import shutil
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 # --- ANSI Color Codes ---
 RED = '\033[0;31m'
 GREEN = '\033[0;32m'
 YELLOW = '\033[1;33m'
 BLUE = '\033[0;34m'
-NC = '\033[0m' # No Color
+NC = '\033[0m'  # No Color
 
 # --- Public API Definition ---
 __all__ = [
@@ -26,26 +26,29 @@ __all__ = [
     'get_battery_status', 'is_process_running', 'get_disk_usage',
 ]
 
-# --- Logging Functions ---
 
+# --- Logging Functions ---
 def log_info(message: str) -> None:
     """Logs an informational message to stdout."""
     print(f"{BLUE}[INFO]{NC} {message}")
+
 
 def log_success(message: str) -> None:
     """Logs a success message to stdout."""
     print(f"{GREEN}[SUCCESS]{NC} {message}")
 
+
 def log_warn(message: str) -> None:
     """Logs a warning message to stdout."""
     print(f"{YELLOW}[WARN]{NC} {message}")
+
 
 def log_error(message: str) -> None:
     """Logs an error message to stderr."""
     print(f"{RED}[ERROR]{NC} {message}", file=sys.stderr)
 
-# --- Process Management ---
 
+# --- Process Management ---
 def launch_command(cmd_str: str) -> bool:
     """
     Safely parse and launch a command string.
@@ -72,8 +75,8 @@ def launch_command(cmd_str: str) -> bool:
         log_error(f"Failed to launch command '{cmd_str}': {e}")
         return False
 
-# --- System Metrics ---
 
+# --- System Metrics ---
 class SystemMetrics:
     """Calculates and caches system metrics like CPU and RAM usage."""
     def __init__(self) -> None:
@@ -131,20 +134,24 @@ class SystemMetrics:
         except Exception:
             return "RAM: N/A"
 
+
 # Module-level instance for backward compatibility with previous imports
 _metrics = SystemMetrics()
+
 
 def get_cpu_usage() -> str:
     """Module-level wrapper for CPU usage."""
     return _metrics.get_cpu_usage()
 
+
 def get_ram_usage() -> str:
     """Module-level wrapper for RAM usage."""
     return _metrics.get_ram_usage()
 
-# --- Extended Utilities ---
 
+# --- Extended Utilities ---
 _BATTERY_PATH = "/sys/class/power_supply"
+
 
 def get_battery_status() -> str:
     """
