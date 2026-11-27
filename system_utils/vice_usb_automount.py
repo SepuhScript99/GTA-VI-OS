@@ -25,8 +25,11 @@ except ImportError:
     try:
         from vice_utils import log_info, log_error
     except ImportError:
-        def log_info(msg): print(f"[INFO] {msg}")
-        def log_error(msg): print(f"[ERROR] {msg}", file=sys.stderr)
+        def log_info(msg):
+            print(f"[INFO] {msg}")
+
+        def log_error(msg):
+            print(f"[ERROR] {msg}", file=sys.stderr)
 
 MOUNT_BASE = Path(os.path.expanduser("~/media"))
 CONFIG_FILE = Path(os.path.expanduser("~/.config/vice-os/usb_automount.json"))
@@ -188,7 +191,7 @@ class USBAutomount:
                 self._mounts[name] = str(mount_dir)
                 log_info(f"Auto-mounted /dev/{name} ({fstype}, {size}) -> {mount_dir}")
                 if self._config["notify"]:
-                    self._notify(f"USB Mounted", f"{name} ({fstype}) mounted at {mount_dir}")
+                    self._notify("USB Mounted", f"{name} ({fstype}) mounted at {mount_dir}")
             else:
                 log_error(f"Mount failed /dev/{name}: {r.stderr}")
                 # Clean up empty dir
