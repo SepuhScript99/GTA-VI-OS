@@ -1397,6 +1397,203 @@ Implemented
 
 ---
 
+## Decision 033
+
+### Date
+
+2026-11-25
+
+### Title
+
+GTA-VI-OS 0.01 Alpha (Build #16): Leonida Dusk Desktop Overhaul, 29 Inline Settings Pages, Backports 6.12 LTS Kernel & Batch 4A (425/500) Tools
+
+### Reason
+
+1. The Applications Launcher used cramped `AppButton` tiles and Settings Center (`desktop/vice_settings.py`) used `AppLauncherPage` stubs instead of live inline controls.
+2. Stock Debian 12 Bookworm (`6.1` kernel) lacked newer hardware/Wi-Fi/GPU firmware support and native desktop USB/media auto-mount integration.
+3. Images exceeding 2 GB (`~2.56 GB` in ISO #15/#16) failed legacy `isoinfo` inspection and exceeded GitHub Releases' 2 GB single-asset upload cap.
+4. Native tools needed real Linux telemetry/controls (`vice_tool_turbo.py`, `vice_tool_radio.py`) alongside the curated 425/500 tool catalog (`18` `vice-native` + `407` Debian/official/Kali tools) and multi-language LTS development stack.
+
+### Alternatives Considered
+
+1. Keep `AppLauncherPage` stubs and external window spawning (poor Settings UX).
+2. Rely on `isoinfo` or skip >2 GB ISO verification (unsafe for release artifacts).
+3. Track Debian testing/unstable globally for newer kernels (destabilizes Bookworm userland).
+
+### Selected Solution
+
+1. Added `desktop/vice_settings_pages.py` implementing all 29 live inline Linux configuration panels backed by `QThread` async probes, integrated into `desktop/vice_settings.py` alongside the full-width `AppCard` grid in `desktop/vice_launcher.py`.
+2. Enabled `bookworm-backports` selectively via `config/apt/preferences.d/90-vice-backports-kernel` (`Pin-Priority: 550` only for `linux-image-*`, `linux-headers-*`, `firmware-*`, `intel-microcode`, `amd64-microcode`) plus `unattended-upgrades` (`config/apt/apt.conf.d/`).
+3. Configured native `udisks2`/`thunar-volman`/`libfm` auto-mount & media auto-play (`config/libfm/libfm.conf`, `config/polkit-1/rules.d/50-vice-udisks-automount.rules`, `config/skel/.config/xfce4/xfconf/xfce-perchannel-xml/thunar-volman.xml`).
+4. Replaced `isoinfo` extraction/inspection in `validation/validate_iso.sh` with `xorriso` (`-osirrox on -extract` and `-lsl`) and added `.github/workflows/release.yml` to split >2 GB ISOs into verified `.part1`/`.part2` release assets with beginner merge scripts (`README.md`).
+5. Completed Batch 4A (`425 / 500` tools in `config/tools_registry.json`), VS Code Leonida Dusk styling, and 11-language LTS developer stack.
+
+### Benefits
+
+- Unified, responsive Leonida Coastal Dusk desktop (`95` Python modules, `0` legacy neon hexes) with zero-stub Settings Center.
+- Modern kernel/firmware hardware compatibility without sacrificing Debian 12 base stability.
+- Reliable CI validation for >2 GB ISO builds and seamless GitHub Release distribution.
+
+### Risks
+
+- External APT repositories (VS Code, .NET 8, NodeSource) require network access during ISO build; graceful Debian fallbacks remain wired in `chroot_scripts/01_install_packages.sh`.
+
+### Compatibility
+
+Fully compatible with Debian 12 Bookworm (`amd64` / `arm64`), X11 Openbox, and Wayland `labwc` sessions.
+
+### Files Affected
+
+- `desktop/vice_launcher.py`
+- `desktop/vice_settings.py`
+- `desktop/vice_settings_pages.py`
+- `desktop/vice_tool_*.py`
+- `config/apt/sources.list`
+- `config/apt/preferences.d/90-vice-backports-kernel`
+- `config/apt/apt.conf.d/20auto-upgrades`
+- `config/apt/apt.conf.d/50unattended-upgrades`
+- `config/libfm/libfm.conf`
+- `config/polkit-1/rules.d/50-vice-udisks-automount.rules`
+- `config/packages.list`
+- `config/tools_registry.json`
+- `validation/validate_iso.sh`
+- `.github/workflows/release.yml`
+- `README.md`
+- `docs/CHANGELOG.md`
+
+### Status
+
+Implemented
+
+---
+
+## Decision 034
+
+### Date
+
+2026-11-27
+
+### Title
+
+Autonomous Evolution Cycles #1–#3: Zero-Flake8 Lint Parity & Settings Center Security/Validation Hardening
+
+### Reason
+
+1. Continuous quality audits after `0.01-alpha` identified 18 Flake8 lint violations across `lib/python/` (14 violations) and `system_utils/vice_usb_automount.py` (4 violations) that blocked `lint.yml` repo-wide green parity.
+2. Security review of the newly added `desktop/vice_settings_pages.py` identified high-priority hardening opportunities per `AI_BOOTSTRAP.md` engineering priority order:
+   - `UsersPage._create_user()` interpolated passwords into a `printf ... | chpasswd` shell string inside `bash -c` argv (exposing credentials briefly via `/proc/<pid>/cmdline` and shell parsing).
+   - `NetworkSharesPage._mount()` interpolated `$fstype` unquoted into `bash -c` without validating mount types or absolute mountpoints.
+   - `CronPage` and `StartupPage` accepted unvalidated multiline/control characters in cron entries and XDG `.desktop` autostart files.
+   - Several table/file handlers accessed `table.item(row, col).text()` without null guards or opened files without context managers.
+
+### Alternatives Considered
+
+1. Keep `printf` inside `bash -c` with `shlex.quote()` (still leaks password into process argv / `/proc/cmdline`).
+2. Extract standalone pure-Python validation/command-builder helpers and pipe credentials strictly via `chpasswd` stdin (chosen — eliminates argv exposure and enables fast unit testing under both real and mocked `PyQt5`).
+
+### Selected Solution
+
+1. **Cycles #1 & #2 (Flake8 Remediation)**: Fixed all 14 lint violations in `lib/python/__init__.py` and `lib/python/vice_utils.py` (`0b38056`) and all 4 lint violations in `system_utils/vice_usb_automount.py` (`8c06b32`), achieving `0` Flake8 violations across all `104` Python files.
+2. **Cycle #3 (`desktop/vice_settings_pages.py` & `tests/test_desktop.py`)**:
+   - Added `_build_create_user_request()` and `_validate_chpasswd_input()` to validate usernames (`_USERNAME_RE`, `_CHPASSWD_USER_RE`), reject `\n`/`\r`/`\0` via `_has_control_chars()`, pipe `user:password\n` exclusively over `chpasswd` stdin (`input_data`), and clear `QLineEdit` password buffers in `finally` blocks in `UsersPage._create_user()` and `UsersPage._change_password()`.
+   - Added `_build_network_mount_command()` validating allowed types (`cifs`, `nfs`, `nfs4`), non-empty share sources without control characters, and absolute mountpoints starting with `/` with `shlex.quote()`.
+   - Added `_validate_cron_entry()` enforcing 5-field schedules or `@macro` aliases and rejecting line-break/NUL injection in `CronPage._add_job()` and `CronPage._save_table()`.
+   - Added `_format_autostart_desktop()` sanitizing single-line `Name`/`Exec` fields in `StartupPage._add_entry()`.
+   - Added `_selected_cell_text()` null-item guards and context-managed `_read_text_stripped()`.
+   - Added 4 unit tests in `TestSettingsPagesSecurityAndValidation` (`tests/test_desktop.py`), bringing total Python unit tests to `90/90`.
+
+### Benefits
+
+- Zero repo-wide Flake8 lint violations (`lint.yml` green across all Python directories).
+- Eliminated credential exposure in process argument tables (`/proc/*/cmdline`) during user creation and password changes.
+- Prevented command/newline injection in network share mounts, crontab entries, and XDG autostart entries.
+- Eliminated potential `AttributeError` crashes on empty table rows and unclosed file handles.
+
+### Risks
+
+- Strict validation rejects intentionally exotic cron extensions beyond 5 fields/`@macro` or non-standard share types outside `cifs`/`nfs`/`nfs4`; documented clearly in validation error dialogs.
+
+### Compatibility
+
+Fully backward compatible for all valid Linux usernames, SMB/NFS shares, standard cron schedules, and desktop autostart entries.
+
+### Files Affected
+
+- `lib/python/__init__.py`
+- `lib/python/vice_utils.py`
+- `system_utils/vice_usb_automount.py`
+- `desktop/vice_settings_pages.py`
+- `tests/test_desktop.py`
+
+### Status
+
+Implemented
+
+---
+
+## Decision 035
+
+### Date
+
+2026-11-28
+
+### Title
+
+Live VirtualBox Runtime & UI Remediation (`0.11`) and `+0.10` Public Release Cadence
+
+### Reason
+
+Live SSH + VirtualBox `VBoxManage` inspection of ISO #16 (`v0.01-alpha`) uncovered 8 real runtime/UI issues: missing `/etc/ufw/user*.rules` preventing UFW startup on Live ISO, `vp-autoupdate.service` syscall/SUID denials plus unbounded background upgrades overflowing Live ISO's `2.0 GB` RAM `tmpfs` overlay, `vice-tool-gparted.desktop` failing without `/usr/sbin` in user `PATH`, `bluetoothctl` hanging/aborting (`QThread: Destroyed while thread is still running`) when no Bluetooth hardware exists, unscoped `background: transparent;` container QSS hiding child `PrimaryButton`s, literal `&&` / mnemonic `_` typography mismatches, and `vice_launcher.py` counting all `vice-tool-*` Debian wrappers as `GTA VI Originals` (`487`) while misrouting `System;Security;` apps into `System` (`Security (1)`). Additionally, project governance requires tagging public GitHub Releases only every `+0.10` internal increment (`0.10` = `v0.01-alpha`, next `v0.02-alpha` at `0.20`).
+
+### Alternatives Considered
+
+1. Cut `v0.02-alpha` immediately for `0.11` (rejected per maintainer `+0.10` release cadence).
+2. Merge `0.11` fixes into `main` to produce fresh verified ISO artifacts (`build.yml` / `ci.yml`) while leaving GitHub Release at `v0.01-alpha` until internal `0.20` (selected).
+
+### Selected Solution
+
+1. Hardened `system_scripts/vp-firewall.sh` (`/usr/share/ufw` rules fallback restore, `grep -qF --`, `LOCK_HELD` cleanup) and `config/systemd/system/vp-autoupdate.service` (valid `dpkg`/`apt` syscalls/capabilities + `ConditionPathExists=!/run/live/medium` Live ISO guard).
+2. Updated `config/tools_registry.json` (`gparted` -> `"/usr/sbin/gparted"`).
+3. Added non-blocking no-adapter preflight (`_bluetooth_preflight`, `_bluetooth_adapter_present`), cancellable subprocess tracking in `_FnWorker`/`_run_sync`, `stdin=subprocess.DEVNULL`, `_augmented_env()`, async `RefreshWorker` in `desktop/vice_bluetooth_manager.py`, and safe orphan thread handling in `desktop/vice_settings.py` / `desktop/vice_settings_pages.py`.
+4. Scoped container QSS (`QWidget#...Host`) across 5 desktop modules, fixed `&`/`&&` strings across Settings/`vice_tool_turbo.py`/`vice_tool_payload_lab.py`, updated `desktop/vice_launcher.py` (`_load_native_tool_slugs()`, `_CATEGORY_PRIORITY`), added regression coverage (`tests/test_desktop.py`, `tests/test_tools_registry.py`, `tests/test_validation.sh`), and verified live in VirtualBox `GTA-VI-OS` with 5 screenshot inspections (`0` failed systemd units, `ufw: active`).
+
+### Benefits
+
+- All 29 Settings pages, Bluetooth Manager, Vice Tool Hub, Applications Launcher, UFW firewall, and GParted work cleanly under real desktop user constraints.
+- Continuous ISO builds stay updated on `main` without premature release churn before `0.20`.
+
+### Risks
+
+- None blocking; unattended auto-updates intentionally remain inactive on Live ISO media (`ConditionPathExists=!/run/live/medium`) and activate automatically on disk installations.
+
+### Compatibility
+
+Fully backwards compatible across live and installed targets.
+
+### Files Affected
+
+- `system_scripts/vp-firewall.sh`
+- `config/systemd/system/vp-autoupdate.service`
+- `config/tools_registry.json`
+- `desktop/vice_settings.py`
+- `desktop/vice_settings_pages.py`
+- `desktop/vice_bluetooth_manager.py`
+- `desktop/vice_launcher.py`
+- `desktop/vice_tool_hub.py`
+- `desktop/vice_tool_cheatsheets.py`
+- `desktop/vice_tool_cyber_deck.py`
+- `desktop/vice_tool_turbo.py`
+- `desktop/vice_tool_payload_lab.py`
+- `tests/test_desktop.py`
+- `tests/test_tools_registry.py`
+- `tests/test_validation.sh`
+
+### Status
+
+Implemented
+
+---
+
 ## Notes
 
 Every architectural decision should be documented.

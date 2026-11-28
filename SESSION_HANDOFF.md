@@ -1,106 +1,54 @@
 # Session Handoff Report
 
-**Generated:** 2026-09-07
-**Current Version:** v1.0 Stable
-**Current Phase:** Maintenance
-**Test Suite:** 28 Python unit tests + 15 integration tests + 40+ system_utils runtime + 9 system_utils structure + 11 common-library = 103+ tests total
+**Generated:** 2026-11-28 (`0.11` Build #17 Prep Checkpoint)
+**Current Version:** `0.11` internal (GitHub Release stays at `v0.01-alpha` until internal `0.20` -> `v0.02-alpha`)
+**Current Phase:** Continuous Evolution, Live VirtualBox Validation & Maintenance (Batch 4A Complete)
+**Test Suite:** 94 Python unit tests + 207 Bash suite checks (`301` total automated cases: `298` passed, `0` failed, `3` skipped) + 6 artifact validators + QEMU smoke test
 
 ---
 
 ## Current Subsystem
-Vice OS v1.0 Stable — Full repository maintenance and quality assurance. All engineering milestones complete.
+
+Vice OS `0.11` — Live VirtualBox ISO #16 Runtime/UI Fixes, `0` Failed Units, and `v0.01-alpha` Release Hold Until `0.20`.
 
 ---
 
 ## Last Completed Work
-- **AI/Decision_Log.md** — Added Decision 029: Panel Config Single Source of Truth (vice_shell.py & systray_manager.py now use panel_config.py)
-- **desktop/systray_manager.py** — Replaced hardcoded stalonetray args with `_pc.STALONETRAY_ARGS` from panel_config.py
-- **desktop/vice_shell.py** — Replaced hardcoded Dock/RunMenu/TopBar dimensions with `_pc()` helper reading from panel_config.py
-- **PROJECT_STATUS.md** — Synchronized with all completed items, security fixes, panel config integration
-- **TODO.md** — All post-v1.0 feature candidates checked off; known issues: "None currently blocking"
-- **ROADMAP.md** — v1.0 status: "All milestones complete. Repository at v1.0 Stable."
-- **README.md** — Test counts and features synchronized
+
+- **`0.11` Live VirtualBox Audit & Fixes (`GTA-VI-OS`)**: Fixed UFW `/usr/share/ufw` fallback (`vp-firewall.sh`), `vp-autoupdate.service` syscall/SUID + `ConditionPathExists=!/run/live/medium`, `gparted` `/usr/sbin/gparted` desktop exec, Bluetooth no-adapter preflight + `QThread` `SIGABRT` cancellation + async `RefreshWorker` (`vice_bluetooth_manager.py`), scoped container QSS (`SettingsBodyHost`, `HubCardsHost`, etc.) restoring hidden `PrimaryButton`s, `&`/`&&` labels, and `vice_launcher.py` category/original classification (`80` Originals, `139` Security) — visually verified with 5 live VM screenshots and `0` failed units.
+- **Release Cadence Policy**: GitHub Releases trigger only every **`+0.10` internal increment** (`0.10` = `v0.01-alpha`, next release `v0.02-alpha` at internal **`0.20`**). Keep ISO CI builds on `main` without tagging `release.yml` between milestones.
+- **Cycle #1 (`0b38056`)**: Fixed all 14 Flake8 lint violations in `lib/python/__init__.py` and `lib/python/vice_utils.py`.
+- **Cycle #2 (`8c06b32`)**: Fixed all 4 Flake8 lint violations in `system_utils/vice_usb_automount.py`, bringing repo-wide Flake8 errors to `0`.
+- **Cycle #3 (`desktop/vice_settings_pages.py`, `tests/test_desktop.py`)**: Hardened `UsersPage` password piping exclusively via `chpasswd` stdin (`_build_create_user_request`, `_validate_chpasswd_input`), `NetworkSharesPage` mount validation/quoting (`_build_network_mount_command`), `CronPage` schedule validation (`_validate_cron_entry`), `StartupPage` `.desktop` sanitization (`_format_autostart_desktop`), null-table/file guards, and added 4 unit tests (`TestSettingsPagesSecurityAndValidation`).
+- **Build #16 / `0.01-alpha` (`29d8734`, `8552f36`)**: Overhauled `desktop/vice_launcher.py` (`AppCard` grid), replaced Settings stubs with `29` live inline pages in `desktop/vice_settings_pages.py`, enabled `bookworm-backports` Linux `6.12` LTS kernel/firmware pinning, enabled native `udisks2`/`thunar-volman` auto-mount, reached `425 / 500` curated tools (Batch 4A), and added `.github/workflows/release.yml` + `xorriso` >2 GB ISO validation.
+- **Doc-Sync Checkpoint**: Reconciled `PROJECT_STATUS.md`, `CHANGELOG.md`, `TODO.md`, `ROADMAP.md`, `SESSION_HANDOFF.md`, `AI/*`, and `docs/*` against live audit metrics.
 
 ---
 
-## All Completed Improvements (Session Scope)
+## Live Repository Metrics (Verified 2026-11-27)
 
-| Area | Change |
-|------|--------|
-| **Security** | Eliminated `eval` injection in `system_utils/input_manager.sh:284`; replaced `eval echo "~$username"` in `system_utils/user_manager.sh:257` with `getent passwd` lookup |
-| **Panel Config Integration** | `vice_shell.py`: RunMenu, Dock, TopBar now read dimensions from `panel_config.py`; `systray_manager.py`: stalonetray args sourced from `panel_config.STALONETRAY_ARGS` |
-| **Test Expansion** | `tests/test_system_utils_runtime.sh`: 4 new functions (delete-requires-name, set-dpi-requires-value, maintenance-help, unknown-command); `tests/test_validation.sh`: session-aware login greeter test (Test 15); `tests/test_vice_utils.py`: 5 Python unit tests (TestPanelConfig + TestSessionWatchdogLogic) |
-| **Documentation Drift** | README.md desktop count 9→10; PROJECT_STATUS.md test counts corrected; ROADMAP.md v0.5 counts updated 19+12→28+15 |
-| **Recovery System** | `vice-recovery.sh` reviewed — flock locking, guarded sub-script calls, clean error handling — no issues found |
-| **Code Quality** | `ob_menu.py`: proper XML escaping, error fallthrough; all 28 Python tests pass |
-
----
-
-## Roadmap Milestone Status
-
-| Version | Status |
-|---------|--------|
-| v0.1 — Foundation | Completed |
-| v0.2 — Build System | Completed |
-| v0.3 — Validation | Completed |
-| v0.4 — Recovery | Completed |
-| v0.5 — Testing | Completed (28 unit + 15 integration + 11 common-lib + 9 structure + 40+ runtime) |
-| v0.6 — Desktop Improvements | Completed |
-| v0.7 — Installer | Completed |
-| v0.8 — Optimization | Completed |
-| v0.9 — Release Candidate | Completed |
-| v1.0 — Stable | **Completed** — All milestones complete |
+| Area | Verified Live State |
+|------|---------------------|
+| **Desktop (`desktop/`)** | `95` `.py` modules (`16` `vice_tool_*.py`, `29` live inline Settings pages, `0` legacy neon hexes) + `3` `.sh` scripts + `style.qss` v4.2 |
+| **Tools Catalog (`config/tools_registry.json`)** | `425 / 500` (`85.0%` — `18` `vice-native` + `407` Debian/official/Kali across 9 categories; `75` slots remaining) |
+| **Packaging & Chroot** | `552` packages in `config/packages.list` (`0` duplicates); `49` scripts in `chroot_scripts/` |
+| **System Utilities & Scripts** | `47` `.sh` + `1` `.py` (`vice_usb_automount.py`) in `system_utils/`; `11` `.sh` in `system_scripts/`; `0` shell `eval` occurrences |
+| **Static & Lint Gates** | `0` Flake8 violations (`104` `.py`), `0` shell syntax/CRLF errors (`145` `.sh`), `0` trailing-whitespace files |
+| **Testing** | `90` Python tests (`28` `vice_utils` + `46` `desktop` + `16` `tools_registry`) + `206` Bash checks across 8 suites (`203` pass, `3` skip) |
 
 ---
 
-## TODO.md Status
+## Remaining Open Backlog
 
-- **Post-v1.0 Feature Candidates:** All 12 items checked off
-  - GUI Settings Center, Wayland session support, Flatpak integration, Raspberry Pi ARM64, Welcome wizard auto-launch, CI static analysis, ARM64 build foundation, Session-aware greeter, Expanded test coverage, Security audit, Panel config integration, ROADMAP.md counts
-- **Known Issues:** "None currently blocking. All post-v1.0 feature candidates implemented."
-
----
-
-## PROJECT_STATUS.md Status
-
-- **Version:** v1.0 Stable
-- **Phase:** Maintenance
-- **Progress:** 100%
-- **Completed:** 61 subsystems (build, rootfs, desktop, bootloader, chroot, validation, testing, CI, recovery, installer, optimization, release automation, ISO validation, boilerplate migration, technical debt, documentation reconciliation, system utilities tests, reliability improvements, performance optimization, first-boot welcome wizard, CI static analysis, Flatpak integration, GUI settings center, Wayland session support, function-level runtime tests, Raspberry Pi ARM64, session-aware login greeter, expanded test coverage, security audit, panel config integration)
-- **In Progress:** None
-- **Blocked:** None
-- **Next Step:** "Sustain and monitor repository health. All roadmap milestones and post-v1.0 feature candidates are complete."
-
----
-
-## Known Issues
-
-- None. All engineering improvements from this session are implemented and verified.
-- Repository health score: 9.4/10
-
----
-
-## Current Architecture State
-
-- **Modular design** with `panel_config.py` as single source of truth for all panel dimensions, dock apps, and stalonetray configuration
-- **All 7 subsystems** (build, config, system, desktop, applications, validation, recovery, testing, release) independently operational
-- **Dependencies** flow downward: Desktop → System → Configuration → Core (no circular dependencies)
-- **Test coverage:** 103+ tests across 5 categories, all passing
-- **Security:** eval injection eliminated, safe home directory lookup implemented, documentation drift corrected
-- **Maintainability:** All hardcoded panel values replaced with config-driven values; single source of truth principle enforced
+1. Commit uncommitted Cycle #3 changes (`desktop/vice_settings_pages.py`, `tests/test_desktop.py`) and doc-sync checkpoint.
+2. `TESTS-RUNNER-COVERAGE`: Invoke `tests/test_system_utils_runtime.sh` inside `tests/run_all_tests.sh`.
+3. `TOOLS-NATIVE-XDG-GAP`: Add `vice-tool-hw-autodetect` to `NATIVE_XDG_CATEGORIES` in `assets/generate_tool_icons.py`.
+4. `DESKTOP-CLOSE-EVENT-GUARD`: Add explicit `closeEvent()` handlers to `14` remaining GUI modules in `desktop/`.
+5. `HYGIENE-LEGACY-SPACE-AI-DOCS`: Consolidate 5 legacy space-named root `AI *.md` stubs with `AI/`.
+6. `TOOLS-EXPANSION-500`: Curate Batch 4B (`425 -> 500` tools, `75` slots remaining).
 
 ---
 
 ## Recommended Next Session Entry Point
 
-If continuing work, the highest-priority remaining items are:
-
-1. **Sustain and monitor** — routine health checks, CI pipeline maintenance
-2. **Future feature candidates** — all already checked off in TODO.md; new candidates would arise from new roadmap milestones
-3. **Archive/cleanup** — optional review of orphaned configs, dead code (per ponytail audit philosophy)
-
-No urgent tasks. Repository is in v1.0 Stable maintenance phase with full test coverage and all engineering improvements implemented.
-
----
-
-**Session Handoff Complete.** Another AI session can continue immediately from this state.
+Commit Cycle #3 and doc-sync changes, then resolve `TESTS-RUNNER-COVERAGE` and `TOOLS-NATIVE-XDG-GAP` before executing Batch 4B tool expansion and GUI `closeEvent()` hardening.

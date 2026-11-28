@@ -1,8 +1,8 @@
 # Desktop Environment Overview
 
-The `desktop/` directory contains 81 components that form the Vice OS desktop experience:
-a core shell/panel, multi-session management (X11 Openbox + Wayland Labwc), and a full application suite.
-All components use PyQt5 and share a common QSS stylesheet (`style.qss`).
+The `desktop/` directory contains 95 Python modules (`desktop/*.py`, including 16 native `vice_tool_*.py` apps), 3 session/launcher `.sh` scripts, and `style.qss` that form the Vice OS desktop experience:
+a unified taskbar shell, multi-session management (X11 Openbox + Wayland Labwc), a 29-page live Settings Center, and a full application suite.
+All GUI components use PyQt5 and share the canonical Leonida Coastal Sunset / Dusk design system (`vice_theme.py` + `style.qss` v4.2).
 
 ---
 
@@ -10,11 +10,12 @@ All components use PyQt5 and share a common QSS stylesheet (`style.qss`).
 
 | File | Purpose |
 |------|---------|
-| `vice_shell.py` | Main desktop shell — TopBar (CPU/RAM/Disk metrics), Dock, RunMenu (Win+Space). Includes global exception handler and auto-restart integration. Session-aware logout. |
+| `vice_theme.py` | Canonical Leonida Coastal Sunset / Dusk palette, `build_app_qss()`, Noto Sans + CJK font helpers, and icon resolver. |
+| `vice_shell.py` | Main desktop shell — unified bottom taskbar, pinned apps, CPU/RAM/Disk metrics, and RunMenu (`Win+Space`). Includes global exception handler and session-aware logout. |
 | `login.py` | Animated login screen and display manager greeter. Features an integrated X11 / Wayland session selection dropdown, authenticates via `su`, and persists session preference to `~/.config/vice-os/session.conf`. |
 | `wayland_session.sh` | Wayland session launcher using the `labwc` compositor, `swaybg` wallpaper, `swayidle`/`swaylock` idle screen locking, and session-aware shell. |
 | `dbus_session.sh` | X11 session initializer — D-Bus, Xresources, PipeWire/PulseAudio, and session watchdog. Launched by `login.py` before Openbox. |
-| `style.qss` | Global Qt6-compatible stylesheet implementing the Neon Miami aesthetic (cyan/magenta). Covers all standard Qt widgets. |
+| `style.qss` | Global Qt stylesheet v4.2 implementing the Leonida Coastal Dusk palette (`#0D0E15` / `#141621` / `#FF5E7E` / `#FF9A62` / `#36D6C3`). Covers all standard Qt widgets. |
 
 ---
 
@@ -45,9 +46,10 @@ All components use PyQt5 and share a common QSS stylesheet (`style.qss`).
 |------|---------|
 | `welcome_wizard.py` | First-boot setup wizard (9 pages: user, timezone, locale, keyboard, Wi-Fi, theme, software). Runs once; flag file prevents re-run. |
 | `welcome_wizard.sh` | Launcher script that checks flag file before starting wizard. |
-| `vice_settings.py` | GUI Settings Center (28 pages incl. Diagnostics, Drivers, Display, Sound, Users, Power). |
+| `vice_settings.py` | GUI Settings Center (`1080x680`) hosting 29 live inline Linux control panels via `vice_settings_pages.py`. |
+| `vice_settings_pages.py` | 29 live inline Linux control panels (Display, Sound 0–100%, Network, Users, Power, Firewall, Storage, Updates, Kernel, VPN, SSH, Network Shares, Cron, Backup, USB, Diagnostics, Drivers, etc.) with background `QThread` probes and validated inputs. |
 | `vice_setup_apps.py` | First-boot registration: generates `.desktop` entries + autostart entries for all apps. |
-| `vice_launcher.py` | Full-screen app launcher — categories, search, favorites, auto-discovery. |
+| `vice_launcher.py` | Full-screen `AppCard` grid launcher (`1040x640`) with categories, debounced search, favorites, and auto-discovery across `425 / 500` tools. |
 | `vice_panel.py` | Top taskbar — launcher button, quick-launch, window list with wmctrl, tray, clock, quick actions. |
 | `vice_widgets.py` | Draggable desktop widgets — clock, system stats, weather placeholder. |
 | `vice_notification_daemon.py` | `org.freedesktop.Notifications` D-Bus server with popup stacking and JSON history. |

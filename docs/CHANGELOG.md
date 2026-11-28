@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- **0.11 (Build #17 Prep — Live VirtualBox Audit, Runtime/UI Remediation & Tests)**:
+  - **Public Release Policy**: Internal development version is now **`0.11`**. GitHub Releases follow a **`+0.10` cadence** (`v0.01-alpha` stays current until internal `0.20` -> `v0.02-alpha`).
+  - Refined `desktop/vice_launcher.py` (`_load_native_tool_slugs()`, `_CATEGORY_PRIORITY`) to separate `80` native `GTA VI Originals` from `407` Debian tools and classify `139` `Security` entries accurately.
+  - Added regression coverage in `tests/test_desktop.py` (`94` Python tests), `tests/test_tools_registry.py`, and `tests/test_validation.sh` (`21` validation checks).
+- **Cycle #3 — Settings Center Security & Input Validation Hardening (`desktop/vice_settings_pages.py`, `tests/test_desktop.py`)**:
+  - Updated `UsersPage._create_user()` and `UsersPage._change_password()` to validate usernames and reject control characters (`\n`, `\r`, `\0`) via `_build_create_user_request()` and `_validate_chpasswd_input()`, pipe credentials exclusively via `chpasswd` stdin (never in `bash -c` argv), and clear `QLineEdit` password buffers.
+  - Validated and quoted mount arguments (`cifs`, `nfs`, `nfs4`, absolute mountpoint, control-char rejection) in `NetworkSharesPage._mount()` via `_build_network_mount_command()`.
+  - Validated 5-field cron schedules and `@macro` aliases while rejecting newline/NUL injection in `CronPage` via `_validate_cron_entry()`.
+  - Sanitized single-line XDG autostart `.desktop` `Name`/`Exec` entries in `StartupPage._add_entry()` via `_format_autostart_desktop()`, and added `_selected_cell_text()` null-item guards plus context-managed `_read_text_stripped()`.
+  - Added 4 unit tests in `TestSettingsPagesSecurityAndValidation` (`tests/test_desktop.py`), bringing Python unit tests to `90/90` passing.
+- **Documentation Sync Checkpoint (Post-Cycle #3)**:
+  - Reconciled root governance files, `docs/`, and `AI/` logs against live audit metrics (`95` desktop `.py` modules, `29` inline settings pages, `425/500` tools, `90` Python tests, `206` Bash checks, `0` Flake8 errors, `0` trailing whitespace).
+
+### Fixed
+
+- **Cycles #1 & #2 — Zero-Flake8 Lint Parity (`lib/python/`, `system_utils/vice_usb_automount.py`)**:
+  - Fixed all 14 Flake8 violations in `lib/python/__init__.py` and `lib/python/vice_utils.py` (`0b38056`).
+  - Fixed all 4 Flake8 violations in `system_utils/vice_usb_automount.py` (`8c06b32`), achieving `0` repo-wide Flake8 violations.
+
+---
+
 ## [0.01-alpha] - 2026-11-25
 
 **GTA-VI-OS 0.01 Alpha — Build #16**
