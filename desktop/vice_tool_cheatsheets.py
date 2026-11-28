@@ -159,7 +159,8 @@ class ViceCommandDeckApp(QMainWindow):
         layout.addWidget(self._search)
 
         cats_host = QWidget(root)
-        cats_host.setStyleSheet("background: transparent;")
+        cats_host.setObjectName("CheatsheetCatsHost")
+        cats_host.setStyleSheet("QWidget#CheatsheetCatsHost { background: transparent; }")
         cats_flow = FlowLayout(cats_host, h_spacing=6, v_spacing=6)
         cats_flow.setContentsMargins(0, 0, 0, 0)
         for cat in CATEGORIES:

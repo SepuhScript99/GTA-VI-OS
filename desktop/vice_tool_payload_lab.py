@@ -824,7 +824,7 @@ class VicePayloadLabApp(QMainWindow):
         splitter.addWidget(rx_card)
 
         # Bottom: HTTP Security Header Audit + Checklist
-        http_card = make_card(title="HTTP Security Headers Audit && Reference", margins=(12, 10, 12, 10), spacing=8)
+        http_card = make_card(title="HTTP Security Headers Audit & Reference", margins=(12, 10, 12, 10), spacing=8)
         curl_row = QHBoxLayout()
         curl_row.setSpacing(8)
         curl_row.addWidget(QLabel("Target URL:"))

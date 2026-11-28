@@ -511,13 +511,13 @@ class ViceTurboApp(QMainWindow):
             "CPU Utilization (Per-Core)", grid, 0, 0, extra="Sampling cores..."
         )
         self._ram_lbl, self._ram_bar, self._zram_lbl = self._make_meter_card(
-            "Memory, Swap && ZRAM", grid, 0, 1, extra="ZRAM: checking..."
+            "Memory, Swap & ZRAM", grid, 0, 1, extra="ZRAM: checking..."
         )
         self._disk_lbl, self._disk_bar, self._io_lbl = self._make_meter_card(
-            "Storage (/) && Live I/O", grid, 1, 0, extra="Disk R/W: - · Net: -"
+            "Storage (/) & Live I/O", grid, 1, 0, extra="Disk R/W: - · Net: -"
         )
 
-        info_card = make_card(title="Thermals, Load && CPU Governor", parent=root)
+        info_card = make_card(title="Thermals, Load & CPU Governor", parent=root)
         self._kernel_lbl = QLabel("Load: - · Temp: - · vm.swappiness: -", info_card)
         self._kernel_lbl.setWordWrap(True)
         self._kernel_lbl.setStyleSheet(f"color: {COLORS['text_secondary']}; font-weight: 600;")

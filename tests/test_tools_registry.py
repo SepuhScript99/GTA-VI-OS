@@ -481,6 +481,7 @@ class TestToolsRegistry(unittest.TestCase):
         tools_by_id = {t["id"]: t for t in reg["tools"]}
 
         expected_gui_fixes = {
+            "gparted": "/usr/sbin/gparted",
             "timeshift": "timeshift-launcher",
             "feh": "feh --scale-down /usr/share/backgrounds",
             "flameshot": "flameshot gui",
@@ -507,16 +508,17 @@ class TestToolsRegistry(unittest.TestCase):
             parts = shlex.split(ex)
             self.assertTrue(parts, f"Empty shlex tokens for {tool['id']}")
             head = parts[0]
+            head_base = os.path.basename(head)
             self.assertNotIn("vice-run-tool", head, f"Registry exec for {tool['id']} should not pre-wrap vice-run-tool")
             for bad_tok in ("|", ";", "&&", "||", "`"):
                 self.assertNotIn(bad_tok, ex, f"Shell metacharacter '{bad_tok}' in {tool['id']} exec: {ex}")
             if tool["terminal"]:
                 if tool["id"] == "python3-flake8" and ex == "python3 -m flake8":
                     continue
-                self.assertNotIn(head, gui_only_bins, f"GUI app '{head}' marked terminal=true for {tool['id']}")
+                self.assertNotIn(head_base, gui_only_bins, f"GUI app '{head}' marked terminal=true for {tool['id']}")
             else:
                 self.assertTrue(
-                    head in gui_only_bins or head == "mpv",
+                    head_base in gui_only_bins or head_base == "mpv",
                     f"Unexpected terminal=false head binary '{head}' for {tool['id']}",
                 )
 

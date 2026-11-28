@@ -329,6 +329,53 @@ _VICE_CAT_LOOKUP = {
 }
 
 
+_CATEGORY_PRIORITY = (
+    "Security",
+    "Development",
+    "Office",
+    "Graphics",
+    "Multimedia",
+    "Internet",
+    "Settings",
+    "System",
+    "Utilities",
+)
+
+_FALLBACK_NATIVE_SLUGS = {
+    "vice-tool-hub", "vice-tool-radio", "vice-tool-net-radar",
+    "vice-tool-missions", "vice-tool-vault", "vice-tool-turbo",
+    "vice-tool-media-studio", "vice-tool-qr-hash", "vice-tool-sys-deck",
+    "vice-tool-cheatsheets", "vice-tool-net-shield", "vice-tool-cyber-deck",
+    "vice-tool-mac-cloak", "vice-tool-office-hub", "vice-tool-clock-sync",
+    "vice-tool-fetch", "vice-tool-payload-lab", "vice-tool-hw-autodetect",
+}
+
+
+def _load_native_tool_slugs() -> set:
+    """Return the set of true Vice OS native vice-tool-* slugs from tools_registry.json."""
+    repo_root = os.path.abspath(os.path.join(DESKTOP_DIR, ".."))
+    candidates = (
+        "/opt/vice-os/tools_registry.json",
+        os.path.join(repo_root, "config", "tools_registry.json"),
+    )
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as fp:
+                    data = json.load(fp)
+                slugs = set()
+                for tool in data.get("tools", []):
+                    if tool.get("gta_themed") or tool.get("package") == "vice-native":
+                        tid = str(tool.get("id", "")).strip().lower().replace(" ", "-")
+                        if tid:
+                            slugs.add(tid if tid.startswith("vice-tool-") else f"vice-tool-{tid}")
+                if slugs:
+                    return slugs
+            except Exception:
+                pass
+    return set(_FALLBACK_NATIVE_SLUGS)
+
+
 def _read_registry_counts() -> tuple:
     """Return (current_count, target_count) from tools_registry.json."""
     repo_root = os.path.abspath(os.path.join(DESKTOP_DIR, ".."))
@@ -383,7 +430,7 @@ def save_favorites(favs):
         pass
 
 
-def _parse_xdg_desktop_file(filepath: str):
+def _parse_xdg_desktop_file(filepath: str, native_slugs: set = None):
     """Parse an XDG .desktop entry and return a unified launcher app dict or None."""
     name = None
     exec_cmd = None
@@ -469,14 +516,23 @@ def _parse_xdg_desktop_file(filepath: str):
         else:
             args = [term_bin, "-e", " ".join(shlex.quote(a) for a in args)]
 
+    mapped_cats = {_XDG_CATEGORY_MAP[c] for c in cats if c in _XDG_CATEGORY_MAP}
     category = "Utilities"
-    for xdg_cat in cats:
-        if xdg_cat in _XDG_CATEGORY_MAP:
-            category = _XDG_CATEGORY_MAP[xdg_cat]
+    for candidate_cat in _CATEGORY_PRIORITY:
+        if candidate_cat in mapped_cats:
+            category = candidate_cat
             break
 
     base_name = os.path.basename(filepath)
-    is_original = base_name.startswith(("vice-", "vice_"))
+    if base_name.startswith("vice-tool-"):
+        slug = os.path.splitext(base_name)[0]
+        known_native = _FALLBACK_NATIVE_SLUGS if native_slugs is None else native_slugs
+        is_original = slug in known_native
+    else:
+        is_original = base_name.startswith(("vice-", "vice_")) or any(
+            os.path.basename(arg).startswith("vice_") and arg.endswith(".py")
+            for arg in args
+        )
     return {
         "id": base_name,
         "name": base_name,
@@ -516,13 +572,14 @@ def discover_apps(desktop_app_dirs=None, include_vice_scripts: bool = True) -> l
     seen_labels = {}
     seen_execs = {}
     seen_vice_scripts = set()
+    native_slugs = _load_native_tool_slugs()
 
     dirs = DESKTOP_APP_DIRS if desktop_app_dirs is None else desktop_app_dirs
     for app_dir in dirs:
         if not app_dir or not os.path.isdir(app_dir):
             continue
         for filepath in sorted(glob.glob(os.path.join(app_dir, "*.desktop"))):
-            entry = _parse_xdg_desktop_file(filepath)
+            entry = _parse_xdg_desktop_file(filepath, native_slugs=native_slugs)
             if not entry:
                 continue
             key = entry["label"].lower()
@@ -808,7 +865,8 @@ class AppLauncher(QWidget):
         QShortcut(QKeySequence("Escape"), self).activated.connect(self.close)
 
         cats_host = QWidget(self)
-        cats_host.setStyleSheet("background: transparent;")
+        cats_host.setObjectName("LauncherCatsHost")
+        cats_host.setStyleSheet("QWidget#LauncherCatsHost { background: transparent; }")
         cats_flow = FlowLayout(cats_host, h_spacing=6, v_spacing=6)
         cats_flow.setContentsMargins(0, 0, 0, 0)
         for cat in CATEGORY_TABS:
@@ -827,7 +885,8 @@ class AppLauncher(QWidget):
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._grid_widget = QWidget()
-        self._grid_widget.setStyleSheet("background: transparent;")
+        self._grid_widget.setObjectName("LauncherGridHost")
+        self._grid_widget.setStyleSheet("QWidget#LauncherGridHost { background: transparent; }")
         self._grid_layout = QGridLayout(self._grid_widget)
         self._grid_layout.setContentsMargins(2, 4, 8, 4)
         self._grid_layout.setSpacing(10)

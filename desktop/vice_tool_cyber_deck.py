@@ -384,7 +384,8 @@ class ViceCyberDeckApp(QMainWindow):
 
         # YARA Rule row (shown only for YARA preset)
         self._yara_row_widget = QWidget(ctrl_card)
-        self._yara_row_widget.setStyleSheet("background: transparent;")
+        self._yara_row_widget.setObjectName("YaraRowHost")
+        self._yara_row_widget.setStyleSheet("QWidget#YaraRowHost { background: transparent; }")
         y_row = QHBoxLayout(self._yara_row_widget)
         y_row.setContentsMargins(0, 0, 0, 0)
         y_row.setSpacing(8)

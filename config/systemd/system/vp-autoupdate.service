@@ -4,6 +4,8 @@ After=network-online.target
 Wants=network-online.target
 # Only run if connected to power (skip on battery)
 ConditionACPower=true
+# Skip unattended upgrades on Live ISO (volatile tmpfs overlay risks ENOSPC)
+ConditionPathExists=!/run/live/medium
 # Prevent running during shutdown to avoid dpkg interruption
 Conflicts=shutdown.target
 Before=shutdown.target
@@ -33,9 +35,9 @@ PrivateTmp=true
 UMask=0022
 
 # Filesystem Protection
-# apt needs write access to /var, /etc, /usr, /boot, /tmp
+# apt/dpkg need write access to /var, /etc, /usr, /boot, /tmp, /run
 ProtectSystem=strict
-ReadWritePaths=-/var -/etc -/usr -/boot -/tmp
+ReadWritePaths=-/var -/etc -/usr -/boot -/tmp -/run
 ProtectHome=true
 
 # Kernel Protection
@@ -44,15 +46,14 @@ ProtectKernelModules=true
 ProtectKernelLogs=true
 ProtectControlGroups=true
 RestrictRealtime=true
-RestrictSUIDSGID=true
+RestrictSUIDSGID=false
 RestrictNamespaces=true
 
-# Capabilities (Restricted to what dpkg/apt need for file ownership and access)
-CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SYS_ADMIN CAP_CHOWN CAP_SETGID CAP_SETUID CAP_FOWNER
+# Capabilities (Restricted to what dpkg/apt need for file ownership, setuid/setgid updates, and access)
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SYS_ADMIN CAP_CHOWN CAP_SETGID CAP_SETUID CAP_FOWNER CAP_FSETID
 
-# System Call Filtering (Allow standard system service calls, block exotic ones)
-SystemCallFilter=@system-service
-SystemCallFilter=~@privileged @resources
+# System Call Filtering (Allow standard service calls including _apt privilege drop and chown)
+SystemCallFilter=@system-service @chown @setuid
 SystemCallErrorNumber=EPERM
 
 # Logging

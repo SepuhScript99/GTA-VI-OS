@@ -17,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 
@@ -66,6 +67,20 @@ from python.vice_utils import log_error, log_info  # noqa: E402
 from vice_theme import COLORS, MONO_STACK, make_badge, resolve_icon, style_badge  # noqa: E402
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+_SBIN_DIRS = ("/usr/local/sbin", "/usr/sbin", "/sbin")
+_WORKER_CTX = threading.local()
+_ORPHAN_WORKERS = []
+
+
+def _augmented_env() -> dict:
+    """Return environment dict with sbin directories appended to PATH."""
+    env = dict(os.environ)
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    for sbin_dir in _SBIN_DIRS:
+        if sbin_dir not in parts:
+            parts.append(sbin_dir)
+    env["PATH"] = os.pathsep.join(parts)
+    return env
 
 
 def _is_root() -> bool:
@@ -82,26 +97,64 @@ def _priv_cmd(cmd: list) -> list:
     return list(cmd)
 
 
+def _bluetooth_preflight(sys_bt_dir: str = "/sys/class/bluetooth") -> tuple:
+    """Fast non-blocking check returning (ready, reason_code) before calling bluetoothctl."""
+    if not shutil.which("bluetoothctl", path=_augmented_env()["PATH"]):
+        return False, "missing_cli"
+    try:
+        has_hw = os.path.isdir(sys_bt_dir) and any(os.scandir(sys_bt_dir))
+    except OSError:
+        has_hw = False
+    if not has_hw:
+        return False, "no_adapter"
+    if shutil.which("systemctl"):
+        ok, st = _run_sync(["systemctl", "is-active", "bluetooth"], timeout=2)
+        if not ok or st.strip() != "active":
+            return False, "service_inactive"
+    return True, "ok"
+
+
 def _run_sync(cmd: list, timeout: int = 8, input_data: str = None) -> tuple:
-    """Run a command synchronously (use inside QThread workers or fast actions)."""
+    """Run a command synchronously (cancellable when executed inside a worker QThread)."""
     if not cmd:
         return False, "Empty command"
+    worker = getattr(_WORKER_CTX, "worker", None)
+    if worker is not None and getattr(worker, "_stopped", False):
+        return False, "Cancelled"
+    proc = None
     try:
-        res = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
-            input=input_data,
-            capture_output=True,
+            stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            env=_augmented_env(),
         )
-        out = (res.stdout or "").strip() or (res.stderr or "").strip()
-        return res.returncode == 0, out
+        if worker is not None and hasattr(worker, "set_proc"):
+            worker.set_proc(proc)
+        try:
+            stdout, stderr = proc.communicate(input=input_data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.3)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.2)
+                except OSError:
+                    pass
+            return False, f"Timed out: {' '.join(cmd)}"
+        out = (stdout or "").strip() or (stderr or "").strip()
+        return proc.returncode == 0, out
     except FileNotFoundError:
         return False, f"Command not found: {cmd[0]}"
-    except subprocess.TimeoutExpired:
-        return False, f"Timed out: {' '.join(cmd)}"
     except Exception as exc:
         return False, str(exc)
+    finally:
+        if worker is not None and hasattr(worker, "clear_proc"):
+            worker.clear_proc(proc)
 
 
 def _btn_text(label: str) -> str:
@@ -119,6 +172,109 @@ def _make_btn(label: str, variant: str = "secondary", parent=None) -> QPushButto
     return btn
 
 
+_USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_CHPASSWD_USER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.-]{0,31}$")
+_ALLOWED_SHARE_TYPES = ("cifs", "nfs", "nfs4")
+_CRON_MACROS = {
+    "@reboot", "@yearly", "@annually", "@monthly",
+    "@weekly", "@daily", "@midnight", "@hourly",
+}
+
+
+def _has_control_chars(value: str) -> bool:
+    """Return True if *value* contains line breaks or NUL bytes."""
+    return any(ch in value for ch in ("\n", "\r", "\0"))
+
+
+def _read_text_stripped(path: str) -> str:
+    """Read a UTF-8 text file safely with an explicit context manager."""
+    with open(path, encoding="utf-8", errors="replace") as fp:
+        return fp.read().strip()
+
+
+def _selected_cell_text(table: QTableWidget, row: int, col: int) -> str:
+    """Return stripped cell text for *(row, col)* or empty string if missing."""
+    if row < 0 or col < 0:
+        return ""
+    item = table.item(row, col)
+    return item.text().strip() if item is not None else ""
+
+
+def _validate_chpasswd_input(uname: str, password: str) -> str:
+    """Validate *uname* and *password* and build safe single-record chpasswd stdin."""
+    clean_user = (uname or "").strip()
+    if not _CHPASSWD_USER_RE.match(clean_user):
+        raise ValueError("Invalid username for password update.")
+    if not password or _has_control_chars(password):
+        raise ValueError("Password cannot be empty or contain control characters.")
+    return f"{clean_user}:{password}\n"
+
+
+def _build_create_user_request(uname: str, password: str, grant_sudo: bool) -> tuple:
+    """Build (shell_script, stdin_payload) for useradd without exposing password in argv."""
+    clean_user = (uname or "").strip()
+    if not _USERNAME_RE.match(clean_user):
+        raise ValueError("Use lowercase letters, digits, '-' or '_'.")
+    script = f"useradd -m -s /bin/bash {shlex.quote(clean_user)}"
+    if grant_sudo:
+        script += f" && usermod -aG sudo {shlex.quote(clean_user)}"
+    input_data = None
+    if password:
+        input_data = _validate_chpasswd_input(clean_user, password)
+        script += " && chpasswd"
+    return script, input_data
+
+
+def _build_network_mount_command(fstype: str, src: str, mp: str) -> list:
+    """Validate and build privileged mount command for SMB/CIFS or NFS shares."""
+    clean_type = (fstype or "").strip().lower()
+    clean_src = (src or "").strip()
+    clean_mp = (mp or "").strip()
+    if clean_type not in _ALLOWED_SHARE_TYPES:
+        raise ValueError(f"Unsupported share type: {fstype}")
+    if not clean_src or _has_control_chars(clean_src):
+        raise ValueError("Enter //host/share or host:/path without control characters.")
+    if not clean_mp or not clean_mp.startswith("/") or _has_control_chars(clean_mp):
+        raise ValueError("Mountpoint must be an absolute path starting with '/'.")
+    script = (
+        f"mkdir -p {shlex.quote(clean_mp)} && "
+        f"mount -t {shlex.quote(clean_type)} {shlex.quote(clean_src)} {shlex.quote(clean_mp)}"
+    )
+    return _priv_cmd(["bash", "-c", script])
+
+
+def _validate_cron_entry(sched: str, cmd: str) -> tuple:
+    """Validate cron schedule/command pair and reject multi-line injection."""
+    if _has_control_chars(sched or "") or _has_control_chars(cmd or ""):
+        raise ValueError("Cron schedule and command cannot contain line breaks.")
+    clean_sched = " ".join((sched or "").split())
+    clean_cmd = (cmd or "").strip()
+    if not clean_sched or not clean_cmd:
+        raise ValueError("Both schedule and command are required.")
+    if clean_sched.startswith("@"):
+        if clean_sched.lower() not in _CRON_MACROS:
+            raise ValueError(f"Unsupported cron macro: {clean_sched}")
+        clean_sched = clean_sched.lower()
+    elif len(clean_sched.split()) != 5:
+        raise ValueError("Cron schedule must have 5 fields (e.g. '0 * * * *') or a @macro.")
+    return clean_sched, clean_cmd
+
+
+def _format_autostart_desktop(name: str, cmd: str) -> str:
+    """Format a sanitized single-line XDG autostart .desktop entry."""
+    clean_name = " ".join(str(name or "").replace("\r", " ").replace("\n", " ").replace("\0", " ").split())
+    clean_cmd = " ".join(str(cmd or "").replace("\r", " ").replace("\n", " ").replace("\0", " ").split())
+    if not clean_name or not clean_cmd:
+        raise ValueError("Both Name and Command are required.")
+    return (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={clean_name}\n"
+        f"Exec={clean_cmd}\n"
+        "X-GNOME-Autostart-enabled=true\n"
+    )
+
+
 class _FnWorker(QThread):
     """Run any callable off the UI thread and emit its result."""
 
@@ -128,15 +284,42 @@ class _FnWorker(QThread):
         super().__init__(parent)
         self._fn = fn
         self._stopped = False
+        self._proc = None
+
+    def set_proc(self, proc):
+        self._proc = proc
+        if self._stopped and proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def clear_proc(self, proc=None):
+        if proc is None or self._proc is proc:
+            self._proc = None
 
     def stop(self):
         self._stopped = True
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.3)
+            except Exception:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
 
     def run(self):
+        _WORKER_CTX.worker = self
         try:
             result = self._fn()
         except Exception as exc:
             result = ("__error__", str(exc))
+        finally:
+            _WORKER_CTX.worker = None
+            self._proc = None
         if not self._stopped:
             self.finished_data.emit(result)
 
@@ -172,10 +355,11 @@ class _StreamWorker(QThread):
         try:
             self._proc = subprocess.Popen(
                 self._cmd,
-                stdin=subprocess.PIPE if self._input_data is not None else None,
+                stdin=subprocess.PIPE if self._input_data is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                env=_augmented_env(),
             )
             if self._input_data is not None and self._proc.stdin:
                 try:
@@ -246,12 +430,13 @@ class BaseSettingsPage(QWidget):
         hl.addLayout(self._hdr_right)
         outer.addWidget(hdr)
 
-        # Scrollable content area
+        # Scrollable content area (scoped selector preserves child PrimaryButton gradients)
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         body_host = QWidget()
-        body_host.setStyleSheet("background: transparent;")
+        body_host.setObjectName("SettingsBodyHost")
+        body_host.setStyleSheet("QWidget#SettingsBodyHost { background: transparent; }")
         self.body = QVBoxLayout(body_host)
         self.body.setContentsMargins(2, 2, 6, 2)
         self.body.setSpacing(10)
@@ -343,11 +528,24 @@ class BaseSettingsPage(QWidget):
             except Exception:
                 pass
         for w in self._workers:
-            if w is not None:
-                if hasattr(w, "stop"):
-                    w.stop()
-                if w.isRunning():
-                    w.wait(2000)
+            if w is not None and hasattr(w, "stop"):
+                w.stop()
+        for w in self._workers:
+            if w is not None and hasattr(w, "isRunning") and w.isRunning():
+                if not w.wait(2500) and w.isRunning():
+                    try:
+                        w.setParent(None)
+                    except Exception:
+                        pass
+                    _ORPHAN_WORKERS.append(w)
+                    try:
+                        w.finished.connect(
+                            lambda _w=w: _ORPHAN_WORKERS.remove(_w)
+                            if _w in _ORPHAN_WORKERS else None
+                        )
+                    except Exception:
+                        pass
+        self._workers.clear()
 
 
 # ==============================================================================
@@ -796,7 +994,7 @@ class NetworkPage(BaseSettingsPage):
         self._active_dev = ""
         self._active_con = ""
 
-        conn_box = QGroupBox("Active Connections & Interface Details")
+        conn_box = QGroupBox("Active Connections && Interface Details")
         cl = QVBoxLayout(conn_box)
         self._dev_table = self._make_table(["Device", "Type", "State", "Connection", "IPv4 / Gateway / DNS", "MAC / Speed"], stretch_col=4)
         self._dev_table.setMinimumHeight(140)
@@ -962,13 +1160,13 @@ class NetworkPage(BaseSettingsPage):
 class VPNPage(BaseSettingsPage):
     def __init__(self):
         super().__init__(
-            "VPN, Tor && Encrypted DNS",
+            "VPN, Tor & Encrypted DNS",
             "Live WireGuard/OpenVPN NM tunnels, Tor/Privoxy/Stubby status, and DNS presets",
             "SHIELD", "aqua",
         )
         self._svc_badges = {}
 
-        svc_box = QGroupBox("Privacy & Tunnel Services")
+        svc_box = QGroupBox("Privacy && Tunnel Services")
         sl = QGridLayout(svc_box)
         for idx, (svc, label) in enumerate([("tor", "Tor Daemon"), ("privoxy", "Privoxy HTTP Proxy"), ("stubby", "Stubby DNS-over-TLS"), ("unbound", "Unbound Resolver")]):
             sl.addWidget(QLabel(label), idx, 0)
@@ -1110,12 +1308,25 @@ class BluetoothPage(BaseSettingsPage):
 
     def refresh_page(self):
         def _probe():
-            if not shutil.which("bluetoothctl"):
-                return {"ok": False, "err": "bluetoothctl not installed"}
-            ok, show = _run_sync(["bluetoothctl", "show"], timeout=4)
+            ready, reason = _bluetooth_preflight()
+            if not ready:
+                if reason == "missing_cli":
+                    return {"ok": False, "err": "bluetoothctl not installed"}
+                note = (
+                    "No Bluetooth hardware adapter detected"
+                    if reason == "no_adapter"
+                    else "Bluetooth service is inactive"
+                )
+                return {"ok": True, "powered": False, "devs": [], "has_ctrl": False, "note": note}
+            ok, show = _run_sync(["bluetoothctl", "show"], timeout=3)
+            if not ok or not show or "No default controller" in show:
+                return {
+                    "ok": True, "powered": False, "devs": [],
+                    "has_ctrl": False, "note": "No Bluetooth controller available",
+                }
             powered = "Powered: yes" in show
-            _, paired = _run_sync(["bluetoothctl", "devices", "Paired"], timeout=4)
-            _, conn = _run_sync(["bluetoothctl", "devices", "Connected"], timeout=4)
+            _, paired = _run_sync(["bluetoothctl", "devices", "Paired"], timeout=3)
+            _, conn = _run_sync(["bluetoothctl", "devices", "Connected"], timeout=3)
             conn_macs = {line.split()[1] for line in conn.splitlines() if len(line.split()) >= 2}
             devs = []
             for line in paired.splitlines():
@@ -1123,7 +1334,7 @@ class BluetoothPage(BaseSettingsPage):
                 if len(parts) >= 3:
                     mac, name = parts[1], parts[2]
                     devs.append((mac, name, "Yes", "Yes" if mac in conn_macs else "No"))
-            return {"ok": True, "powered": powered, "devs": devs, "has_ctrl": ok and bool(show)}
+            return {"ok": True, "powered": powered, "devs": devs, "has_ctrl": True, "note": ""}
 
         self._run_bg(_probe, self._populate, "Querying Bluetooth adapter...")
 
@@ -1135,10 +1346,11 @@ class BluetoothPage(BaseSettingsPage):
         self._pwr_badge.setText("POWER: ON" if pwr else ("POWER: OFF" if data["has_ctrl"] else "NO ADAPTER"))
         style_badge(self._pwr_badge, "success" if pwr else "neutral")
         self._pwr_btn.setText("Turn Off" if pwr else "Turn On")
+        self._pwr_btn.setEnabled(bool(data["has_ctrl"]))
         self._table.setRowCount(0)
         for mac, name, paired, conn in data["devs"]:
             self._add_dev_row(mac, name, paired, conn)
-        self.set_status(f"{len(data['devs'])} paired device(s)", "ok")
+        self.set_status(data.get("note") or f"{len(data['devs'])} paired device(s)", "ok" if data["has_ctrl"] else "warn")
 
     def _add_dev_row(self, mac, name, paired, conn):
         for r in range(self._table.rowCount()):
@@ -1155,7 +1367,10 @@ class BluetoothPage(BaseSettingsPage):
         on = "ON" not in self._pwr_badge.text()
 
         def _do():
-            if on and shutil.which("rfkill"):
+            ready, reason = _bluetooth_preflight()
+            if not ready:
+                return False, f"Bluetooth unavailable ({reason.replace('_', ' ')})"
+            if on and shutil.which("rfkill", path=_augmented_env()["PATH"]):
                 _run_sync(["rfkill", "unblock", "bluetooth"], timeout=3)
             return _run_sync(["bluetoothctl", "power", "on" if on else "off"], timeout=5)
 
@@ -1163,7 +1378,10 @@ class BluetoothPage(BaseSettingsPage):
 
     def _scan_devices(self):
         def _do():
-            _run_sync(["bluetoothctl", "power", "on"], timeout=4)
+            ready, reason = _bluetooth_preflight()
+            if not ready:
+                return False, [], f"Bluetooth unavailable ({reason.replace('_', ' ')})"
+            _run_sync(["bluetoothctl", "power", "on"], timeout=3)
             ok, out = _run_sync(["bluetoothctl", "--timeout", "8", "scan", "on"], timeout=12)
             found = []
             for line in out.splitlines():
@@ -1176,7 +1394,10 @@ class BluetoothPage(BaseSettingsPage):
             ok, found, out = res
             for mac, name in found:
                 self._add_dev_row(mac, name, "No", "No")
-            self.set_status(f"Scan finished ({len(found)} device(s) seen)", "ok" if ok or found else "warn")
+            if found:
+                self.set_status(f"Scan finished ({len(found)} device(s) seen)", "ok")
+            else:
+                self.set_status(out or "Scan finished (0 devices seen)", "warn")
 
         self._run_bg(_do, _done, "Scanning Bluetooth devices (8s)...")
 
@@ -1342,14 +1563,14 @@ class FirewallPage(BaseSettingsPage):
 class DateTimePage(BaseSettingsPage):
     def __init__(self):
         super().__init__(
-            "Date, Time && Timezone",
+            "Date, Time & Timezone",
             "Live local clock, host/NTP sync via vice-timesync, searchable IANA selector, Chrony status",
             "UTC", "aqua",
         )
         self._zones = []
         self._timesync_bin = self._find_timesync()
 
-        clock_box = QGroupBox("Local Clock & Host Sync")
+        clock_box = QGroupBox("Local Clock && Host Sync")
         cl = QHBoxLayout(clock_box)
         left = QVBoxLayout()
         self._clock_lbl = QLabel("--:--:--")
@@ -1360,7 +1581,7 @@ class DateTimePage(BaseSettingsPage):
         left.addWidget(self._date_lbl)
         cl.addLayout(left, 1)
 
-        sync_btn = _make_btn("Sync With Host && Internet", "primary", clock_box)
+        sync_btn = _make_btn("Sync With Host & Internet", "primary", clock_box)
         sync_btn.clicked.connect(lambda: self._run_timesync(["--auto", "--force"], "Syncing clock & timezone..."))
         cl.addWidget(sync_btn)
         self.body.addWidget(clock_box)
@@ -1381,7 +1602,7 @@ class DateTimePage(BaseSettingsPage):
         tl.addWidget(set_tz_btn, 0, Qt.AlignLeft)
         self.body.addWidget(tz_box)
 
-        chrony_box = QGroupBox("Chrony & timedatectl Status")
+        chrony_box = QGroupBox("Chrony && timedatectl Status")
         chl = QVBoxLayout(chrony_box)
         self._chrony_out = QPlainTextEdit()
         self._chrony_out.setReadOnly(True)
@@ -1612,7 +1833,7 @@ class _BaseBlockStoragePage(BaseSettingsPage):
         self._cb_audio = QCheckBox("Auto-play Audio CDs / media with MPV (autoplay-audio-cds)")
         for cb in (self._cb_startup, self._cb_removable, self._cb_autorun, self._cb_autobrowse, self._cb_audio):
             al.addWidget(cb)
-        save_auto = _make_btn("Save Auto-Mount && Auto-Play Settings", "secondary", auto_box)
+        save_auto = _make_btn("Save Auto-Mount & Auto-Play Settings", "secondary", auto_box)
         save_auto.clicked.connect(self._save_automount)
         al.addWidget(save_auto, 0, Qt.AlignLeft)
         self.body.addWidget(auto_box)
@@ -1680,7 +1901,7 @@ class _BaseBlockStoragePage(BaseSettingsPage):
 class StoragePage(_BaseBlockStoragePage):
     def __init__(self):
         super().__init__(
-            "Storage, Disks && Auto-Mount",
+            "Storage, Disks & Auto-Mount",
             "Live lsblk/df partitions, udisksctl mount/eject, and native libfm/thunar-volman auto-mount",
             "STORAGE", False,
         )
@@ -1689,7 +1910,7 @@ class StoragePage(_BaseBlockStoragePage):
 class USBPage(_BaseBlockStoragePage):
     def __init__(self):
         super().__init__(
-            "USB Drives && Auto-Play",
+            "USB Drives & Auto-Play",
             "Removable USB storage mount/eject plus native USB auto-mount & media auto-play controls",
             "USB", True,
         )
@@ -1715,7 +1936,7 @@ class USBPage(_BaseBlockStoragePage):
 class UpdatesPage(BaseSettingsPage):
     def __init__(self):
         super().__init__(
-            "System Updates, Kernel Pin && Firmware",
+            "System Updates, Kernel Pin & Firmware",
             "Live Debian APT upgrades, bookworm-backports kernel pin, unattended-upgrades, and fwupd",
             "APT + FWUPD", "aqua",
         )
@@ -1831,7 +2052,7 @@ class UpdatesPage(BaseSettingsPage):
 class KernelPage(BaseSettingsPage):
     def __init__(self):
         super().__init__(
-            "Kernel, Modules && Sysctl",
+            "Kernel, Modules & Sysctl",
             "Live kernel release, bookworm-backports policy, loaded modules, and sysctl tuning",
             "KERNEL", "coral",
         )
@@ -1843,7 +2064,7 @@ class KernelPage(BaseSettingsPage):
         tl.addWidget(self._kern_info)
         self.body.addWidget(top)
 
-        sys_box = QGroupBox("Live Sysctl Network & VM Parameters")
+        sys_box = QGroupBox("Live Sysctl Network && VM Parameters")
         sl = QHBoxLayout(sys_box)
         self._sys_key = QComboBox()
         self._sys_key.addItems([
@@ -1917,11 +2138,11 @@ class KernelPage(BaseSettingsPage):
 class PowerPage(BaseSettingsPage):
     def __init__(self):
         super().__init__(
-            "Power, CPU Governor && Session",
+            "Power, CPU Governor & Session",
             "Live AC/Battery telemetry, CPU scaling governor, DPMS screen blanking, and power actions",
             "POWER", "aqua",
         )
-        bat_box = QGroupBox("Battery & Power Supply")
+        bat_box = QGroupBox("Battery && Power Supply")
         bl = QVBoxLayout(bat_box)
         self._bat_bar = QProgressBar()
         self._bat_bar.setRange(0, 100)
@@ -1930,7 +2151,7 @@ class PowerPage(BaseSettingsPage):
         bl.addWidget(self._bat_lbl)
         self.body.addWidget(bat_box)
 
-        gov_box = QGroupBox("CPU Scaling Governor & Screen Blanking")
+        gov_box = QGroupBox("CPU Scaling Governor && Screen Blanking")
         gl = QFormLayout(gov_box)
         gov_row = QHBoxLayout()
         self._gov_combo = QComboBox()
@@ -1973,8 +2194,8 @@ class PowerPage(BaseSettingsPage):
             for bp in ("/sys/class/power_supply/BAT0", "/sys/class/power_supply/BAT1"):
                 if os.path.isdir(bp):
                     try:
-                        cap = open(os.path.join(bp, "capacity"), encoding="utf-8").read().strip()
-                        st = open(os.path.join(bp, "status"), encoding="utf-8").read().strip()
+                        cap = _read_text_stripped(os.path.join(bp, "capacity"))
+                        st = _read_text_stripped(os.path.join(bp, "status"))
                         bat = (int(cap) if cap.isdigit() else 100, st)
                         break
                     except OSError:
@@ -1982,10 +2203,13 @@ class PowerPage(BaseSettingsPage):
             avail_govs, cur_gov = [], ""
             g_avail = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors"
             g_cur = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
-            if os.path.isfile(g_avail):
-                avail_govs = open(g_avail, encoding="utf-8").read().strip().split()
-            if os.path.isfile(g_cur):
-                cur_gov = open(g_cur, encoding="utf-8").read().strip()
+            try:
+                if os.path.isfile(g_avail):
+                    avail_govs = _read_text_stripped(g_avail).split()
+                if os.path.isfile(g_cur):
+                    cur_gov = _read_text_stripped(g_cur)
+            except OSError:
+                pass
             return {"bat": bat, "govs": avail_govs, "cur_gov": cur_gov}
 
         self._run_bg(_probe, self._populate, "Reading battery & CPU governor...")
@@ -2037,7 +2261,7 @@ class PowerPage(BaseSettingsPage):
 class UsersPage(BaseSettingsPage):
     def __init__(self):
         super().__init__(
-            "User Accounts && Groups",
+            "User Accounts & Groups",
             "Local Linux accounts (/etc/passwd UID >= 1000), group memberships, password & user creation",
             "USERS", "coral",
         )
@@ -2085,7 +2309,10 @@ class UsersPage(BaseSettingsPage):
         if row < 0:
             QMessageBox.warning(self, "No Selection", "Select a user first.")
             return
-        uname = self._table.item(row, 0).text()
+        uname = _selected_cell_text(self._table, row, 0)
+        if not uname:
+            QMessageBox.warning(self, "No Selection", "Select a valid user row first.")
+            return
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Change Password: {uname}")
         fl = QFormLayout(dlg)
@@ -2104,7 +2331,24 @@ class UsersPage(BaseSettingsPage):
         if not pw1.text() or pw1.text() != pw2.text():
             QMessageBox.warning(self, "Mismatch", "Passwords are empty or do not match.")
             return
-        self._run_cmd_bg(_priv_cmd(["chpasswd"]), lambda ok, out: (self.set_status(f"Password updated for {uname}", "ok") if ok else QMessageBox.warning(self, "Failed", out)), f"Updating password for {uname}...", input_data=f"{uname}:{pw1.text()}\n")
+        try:
+            payload = _validate_chpasswd_input(uname, pw1.text())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Password", str(exc))
+            return
+        finally:
+            pw1.clear()
+            pw2.clear()
+        self._run_cmd_bg(
+            _priv_cmd(["chpasswd"]),
+            lambda ok, out: (
+                self.set_status(f"Password updated for {uname}", "ok")
+                if ok
+                else QMessageBox.warning(self, "Failed", out)
+            ),
+            f"Updating password for {uname}...",
+            input_data=payload,
+        )
 
     def _create_user(self):
         dlg = QDialog(self)
@@ -2125,15 +2369,23 @@ class UsersPage(BaseSettingsPage):
         if dlg.exec_() != QDialog.Accepted:
             return
         uname = un.text().strip()
-        if not re.match(r"^[a-z_][a-z0-9_-]{0,31}$", uname):
-            QMessageBox.warning(self, "Invalid Username", "Use lowercase letters, digits, '-' or '_'.")
+        try:
+            script, input_data = _build_create_user_request(uname, pw.text(), sudo_cb.isChecked())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid User Input", str(exc))
             return
-        script = f"useradd -m -s /bin/bash {shlex.quote(uname)}"
-        if sudo_cb.isChecked():
-            script += f" && usermod -aG sudo {shlex.quote(uname)}"
-        if pw.text():
-            script += f" && printf '%s:%s\\n' {shlex.quote(uname)} {shlex.quote(pw.text())} | chpasswd"
-        self._run_cmd_bg(_priv_cmd(["bash", "-c", script]), lambda ok, out: (self.refresh_page() if ok else QMessageBox.warning(self, "Create User Failed", out)), f"Creating user {uname}...")
+        finally:
+            pw.clear()
+        self._run_cmd_bg(
+            _priv_cmd(["bash", "-c", script]),
+            lambda ok, out: (
+                self.refresh_page()
+                if ok
+                else QMessageBox.warning(self, "Create User Failed", out)
+            ),
+            f"Creating user {uname}...",
+            input_data=input_data,
+        )
 
 
 # ==============================================================================
@@ -2144,7 +2396,7 @@ class UsersPage(BaseSettingsPage):
 class PrintersPage(BaseSettingsPage):
     def __init__(self):
         super().__init__(
-            "Printers && CUPS Queues",
+            "Printers & CUPS Queues",
             "Live CUPS service status, configured printers, active print jobs, and test page",
             "CUPS", "aqua",
         )
@@ -2256,7 +2508,7 @@ class PrintersPage(BaseSettingsPage):
 class ThemePage(BaseSettingsPage):
     def __init__(self):
         super().__init__(
-            "Theme && Appearance",
+            "Theme & Appearance",
             "Live GTK3 theme, icon theme, font settings, and Openbox window decoration",
             "LEONIDA DUSK", "coral",
         )
@@ -2446,11 +2698,11 @@ class WallpaperPage(BaseSettingsPage):
 class KeyboardPage(BaseSettingsPage):
     def __init__(self):
         super().__init__(
-            "Keyboard Layout && Shortcuts",
+            "Keyboard Layout & Shortcuts",
             "Live X11 keymap layout (setxkbmap), repeat rate (xset), and Openbox shortcuts",
             "XKB", "coral",
         )
-        box = QGroupBox("Keyboard Layout & Repeat Rate")
+        box = QGroupBox("Keyboard Layout && Repeat Rate")
         fl = QFormLayout(box)
         self._layout_cb = QComboBox()
         self._layout_cb.setEditable(True)
@@ -2522,12 +2774,12 @@ class KeyboardPage(BaseSettingsPage):
 class MousePage(BaseSettingsPage):
     def __init__(self):
         super().__init__(
-            "Mouse && Touchpad",
+            "Mouse & Touchpad",
             "Live libinput/xinput pointer speed, natural scrolling, tap-to-click, and cursor size",
             "XINPUT", "aqua",
         )
         self._devs = []
-        box = QGroupBox("Pointer & Touchpad Controls")
+        box = QGroupBox("Pointer && Touchpad Controls")
         fl = QFormLayout(box)
 
         self._dev_cb = QComboBox()
@@ -2604,7 +2856,7 @@ class AccessibilityPage(BaseSettingsPage):
             "Text scaling factor, cursor size, and sticky/slow/bounce keyboard assist",
             "A11Y", "aqua",
         )
-        box = QGroupBox("Visual & Keyboard Accessibility")
+        box = QGroupBox("Visual && Keyboard Accessibility")
         fl = QFormLayout(box)
         self._scale_cb = QComboBox()
         for label, val in (("100% (1.0x)", 1.0), ("115% (1.15x)", 1.15), ("125% (1.25x)", 1.25), ("150% (1.5x)", 1.5)):
@@ -2689,7 +2941,7 @@ class AccessibilityPage(BaseSettingsPage):
 class SecurityPage(BaseSettingsPage):
     def __init__(self):
         super().__init__(
-            "System Security && Hardening",
+            "System Security & Hardening",
             "Live listening sockets (ss), UFW/AppArmor/chkrootkit posture, and kernel sysctl audit",
             "AUDIT", "coral",
         )
@@ -2826,7 +3078,8 @@ class StartupPage(BaseSettingsPage):
             if not os.path.exists(target):
                 shutil.copy2(path, target)
         try:
-            lines = open(target, encoding="utf-8", errors="replace").readlines()
+            with open(target, encoding="utf-8", errors="replace") as fp:
+                lines = fp.readlines()
             out_lines, found = [], False
             for ln in lines:
                 if ln.strip().startswith("X-GNOME-Autostart-enabled="):
@@ -2856,13 +3109,18 @@ class StartupPage(BaseSettingsPage):
         btns.accepted.connect(dlg.accept)
         btns.rejected.connect(dlg.reject)
         fl.addRow(btns)
-        if dlg.exec_() != QDialog.Accepted or not nm.text().strip() or not cmd.text().strip():
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        try:
+            entry_text = _format_autostart_desktop(nm.text(), cmd.text())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Entry", str(exc))
             return
         slug = re.sub(r"[^a-z0-9_-]+", "-", nm.text().strip().lower()).strip("-") or "custom"
         os.makedirs(self.USER_DIR, exist_ok=True)
         dest = os.path.join(self.USER_DIR, f"{slug}.desktop")
         with open(dest, "w", encoding="utf-8", newline="\n") as fp:
-            fp.write(f"[Desktop Entry]\nType=Application\nName={nm.text().strip()}\nExec={cmd.text().strip()}\nX-GNOME-Autostart-enabled=true\n")
+            fp.write(entry_text)
         self.refresh_page()
 
     def _delete_entry(self):
@@ -2965,7 +3223,7 @@ class CleanupPage(BaseSettingsPage):
 class SSHPage(BaseSettingsPage):
     def __init__(self):
         super().__init__(
-            "OpenSSH Server && Keys",
+            "OpenSSH Server & Keys",
             "Live sshd service toggle, ~/.ssh public key management, and Ed25519 key generation",
             "SSH", "aqua",
         )
@@ -3012,7 +3270,7 @@ class SSHPage(BaseSettingsPage):
     def _show_pub(self, path: str):
         if path and os.path.isfile(path):
             try:
-                self._pub_view.setPlainText(open(path, encoding="utf-8", errors="replace").read().strip())
+                self._pub_view.setPlainText(_read_text_stripped(path))
             except OSError:
                 pass
 
@@ -3085,18 +3343,37 @@ class NetworkSharesPage(BaseSettingsPage):
         src = self._src_ed.text().strip()
         mp = self._mp_ed.text().strip() or "/mnt/shares/share"
         fstype = self._type_cb.currentText()
-        if not src:
-            QMessageBox.warning(self, "Missing Source", "Enter //host/share or host:/path.")
+        try:
+            cmd = _build_network_mount_command(fstype, src, mp)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Share Configuration", str(exc))
             return
-        cmd = _priv_cmd(["bash", "-c", f"mkdir -p {shlex.quote(mp)} && mount -t {fstype} {shlex.quote(src)} {shlex.quote(mp)}"])
-        self._run_cmd_bg(cmd, lambda ok, out: (self.refresh_page() if ok else QMessageBox.warning(self, "Mount Failed", out)), f"Mounting {src}...")
+        self._run_cmd_bg(
+            cmd,
+            lambda ok, out: (
+                self.refresh_page()
+                if ok
+                else QMessageBox.warning(self, "Mount Failed", out)
+            ),
+            f"Mounting {src}...",
+        )
 
     def _unmount(self):
         row = self._table.currentRow()
         if row < 0:
             return
-        mp = self._table.item(row, 1).text()
-        self._run_cmd_bg(_priv_cmd(["umount", mp]), lambda ok, out: (self.refresh_page() if ok else QMessageBox.warning(self, "Unmount Failed", out)), f"Unmounting {mp}...")
+        mp = _selected_cell_text(self._table, row, 1)
+        if not mp:
+            return
+        self._run_cmd_bg(
+            _priv_cmd(["umount", mp]),
+            lambda ok, out: (
+                self.refresh_page()
+                if ok
+                else QMessageBox.warning(self, "Unmount Failed", out)
+            ),
+            f"Unmounting {mp}...",
+        )
 
 
 class CronPage(BaseSettingsPage):
@@ -3160,7 +3437,16 @@ class CronPage(BaseSettingsPage):
     def _save_table(self):
         lines = []
         for r in range(self._table.rowCount()):
-            lines.append(f"{self._table.item(r, 0).text()} {self._table.item(r, 1).text()}")
+            sched = _selected_cell_text(self._table, r, 0)
+            cmd = _selected_cell_text(self._table, r, 1)
+            if not sched or not cmd:
+                continue
+            try:
+                clean_s, clean_c = _validate_cron_entry(sched, cmd)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Invalid Cron Entry", str(exc))
+                return
+            lines.append(f"{clean_s} {clean_c}")
         payload = ("\n".join(lines) + "\n") if lines else ""
         ok, err = _run_sync(["crontab", "-"], timeout=4, input_data=payload)
         if ok:
@@ -3169,9 +3455,10 @@ class CronPage(BaseSettingsPage):
             QMessageBox.warning(self, "Crontab Error", err)
 
     def _add_job(self):
-        sched = self._sched_ed.text().strip()
-        cmd = self._cmd_ed.text().strip()
-        if not sched or not cmd:
+        try:
+            sched, cmd = _validate_cron_entry(self._sched_ed.text(), self._cmd_ed.text())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Cron Entry", str(exc))
             return
         r = self._table.rowCount()
         self._table.insertRow(r)
@@ -3190,7 +3477,7 @@ class CronPage(BaseSettingsPage):
 class BackupPage(BaseSettingsPage):
     def __init__(self):
         super().__init__(
-            "Backup && Snapshots",
+            "Backup & Snapshots",
             "Create compressed tar archives of home directories and manage Timeshift snapshots",
             "BACKUP", "aqua",
         )

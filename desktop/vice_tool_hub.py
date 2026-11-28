@@ -205,7 +205,8 @@ class ViceToolHub(QMainWindow):
 
         # Responsive Category Pills
         self._cats_host = QWidget(root)
-        self._cats_host.setStyleSheet("background: transparent;")
+        self._cats_host.setObjectName("HubCatsHost")
+        self._cats_host.setStyleSheet("QWidget#HubCatsHost { background: transparent; }")
         self._cats_flow = FlowLayout(self._cats_host, h_spacing=6, v_spacing=6)
         self._cats_flow.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._cats_host)
@@ -214,7 +215,8 @@ class ViceToolHub(QMainWindow):
         self._scroll = QScrollArea(root)
         self._scroll.setWidgetResizable(True)
         self._cards_host = QWidget()
-        self._cards_host.setStyleSheet("background: transparent;")
+        self._cards_host.setObjectName("HubCardsHost")
+        self._cards_host.setStyleSheet("QWidget#HubCardsHost { background: transparent; }")
         self._grid = QGridLayout(self._cards_host)
         self._grid.setContentsMargins(2, 4, 8, 4)
         self._grid.setSpacing(10)

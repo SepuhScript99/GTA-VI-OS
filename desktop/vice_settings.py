@@ -667,6 +667,9 @@ class AboutPage(QWidget):
         layout.addWidget(license_lbl)
 
 
+_SETTINGS_ORPHAN_WORKERS = []
+
+
 class SettingsWindow(QWidget):
     def __init__(self, initial_page: str = None):
         super().__init__()
@@ -757,18 +760,31 @@ class SettingsWindow(QWidget):
             page = self._stack.widget(idx)
             if hasattr(page, "stop_workers"):
                 page.stop_workers()
+            workers = []
             worker = getattr(page, "_worker", None)
             if worker is not None:
-                if hasattr(worker, "stop"):
-                    worker.stop()
-                if worker.isRunning():
-                    worker.wait(2500)
+                workers.append(worker)
             for w in getattr(page, "_workers", ()):
-                if w is not None:
-                    if hasattr(w, "stop"):
-                        w.stop()
-                    if w.isRunning():
-                        w.wait(2500)
+                if w is not None and w not in workers:
+                    workers.append(w)
+            for w in workers:
+                if hasattr(w, "stop"):
+                    w.stop()
+            for w in workers:
+                if hasattr(w, "isRunning") and w.isRunning():
+                    if not w.wait(2500) and w.isRunning():
+                        try:
+                            w.setParent(None)
+                        except Exception:
+                            pass
+                        _SETTINGS_ORPHAN_WORKERS.append(w)
+                        try:
+                            w.finished.connect(
+                                lambda _w=w: _SETTINGS_ORPHAN_WORKERS.remove(_w)
+                                if _w in _SETTINGS_ORPHAN_WORKERS else None
+                            )
+                        except Exception:
+                            pass
         super().closeEvent(event)
 
 

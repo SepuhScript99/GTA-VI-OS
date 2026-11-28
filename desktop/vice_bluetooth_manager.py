@@ -33,17 +33,52 @@ from vice_theme import (  # noqa: E402
 
 WINDOW_WIDTH = 860
 WINDOW_HEIGHT = 580
+_ORPHAN_BT_WORKERS = []
 
 
-def btctl(*args):
+def _bluetooth_adapter_present(sys_bt_dir: str = "/sys/class/bluetooth") -> bool:
+    """Return True only when at least one Bluetooth controller exists in sysfs."""
+    try:
+        return os.path.isdir(sys_bt_dir) and any(os.scandir(sys_bt_dir))
+    except OSError:
+        return False
+
+
+def _bluetooth_service_active() -> bool:
+    """Return True if systemd reports bluetooth.service as active."""
+    if not shutil.which("systemctl"):
+        return True
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", "bluetooth"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        return res.returncode == 0 and res.stdout.strip() == "active"
+    except Exception:
+        return False
+
+
+def btctl(*args, timeout: int = 4):
+    """Run bluetoothctl non-interactively after verifying hardware and service readiness."""
     if not shutil.which("bluetoothctl"):
         return "bluetoothctl not installed", False
+    if not _bluetooth_adapter_present():
+        return "No Bluetooth adapter available", False
+    if not _bluetooth_service_active():
+        return "bluetooth service is inactive", False
     try:
         r = subprocess.run(
             ["bluetoothctl"] + list(args),
-            capture_output=True, text=True, timeout=10
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
         )
-        return r.stdout.strip(), r.returncode == 0
+        out = (r.stdout or "").strip() or (r.stderr or "").strip()
+        return out, r.returncode == 0
     except Exception as e:
         return str(e), False
 
@@ -71,15 +106,27 @@ class ScanWorker(QThread):
                     pass
 
     def run(self):
-        if not shutil.which("bluetoothctl"):
+        if not all((
+            shutil.which("bluetoothctl"),
+            _bluetooth_adapter_present(),
+            _bluetooth_service_active(),
+        )):
             if not self._stopped:
                 self.finished.emit()
             return
         try:
-            subprocess.run(["bluetoothctl", "power", "on"], capture_output=True, timeout=5)
+            subprocess.run(
+                ["bluetoothctl", "power", "on"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=4,
+            )
             self._proc = subprocess.Popen(
                 ["bluetoothctl", "scan", "on"],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
             )
             start = time.time()
             while not self._stopped and time.time() - start < 10:
@@ -105,18 +152,77 @@ class ScanWorker(QThread):
                     self._proc.kill()
             self._proc = None
             try:
-                subprocess.run(["bluetoothctl", "scan", "off"], capture_output=True, timeout=3)
+                subprocess.run(
+                    ["bluetoothctl", "scan", "off"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=3,
+                )
             except Exception:
                 pass
         if not self._stopped:
             self.finished.emit()
 
 
+class RefreshWorker(QThread):
+    """Fetch adapter status and paired/connected devices off the UI thread."""
+
+    loaded = pyqtSignal(dict)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._stopped = False
+
+    def stop(self):
+        self._stopped = True
+
+    def run(self):
+        if not shutil.which("bluetoothctl"):
+            res = {"state": "missing", "powered": False, "devices": [], "note": "bluetoothctl not installed"}
+        elif not _bluetooth_adapter_present():
+            res = {"state": "no_adapter", "powered": False, "devices": [], "note": "No Bluetooth hardware detected"}
+        elif not _bluetooth_service_active():
+            res = {"state": "inactive", "powered": False, "devices": [], "note": "Bluetooth service is inactive"}
+        else:
+            show, ok_show = btctl("show", timeout=3)
+            if self._stopped:
+                return
+            if not ok_show or not show or "No default controller" in show:
+                res = {"state": "no_adapter", "powered": False, "devices": [], "note": "No Bluetooth controller available"}
+            else:
+                powered = "Powered: yes" in show
+                paired_out, _ = btctl("devices", "Paired", timeout=3)
+                if self._stopped:
+                    return
+                conn_out, _ = btctl("devices", "Connected", timeout=3)
+                if self._stopped:
+                    return
+                conn_macs = {
+                    line.split()[1]
+                    for line in conn_out.splitlines()
+                    if len(line.split()) >= 2
+                }
+                devices = []
+                for line in paired_out.splitlines():
+                    parts = line.split(None, 2)
+                    if len(parts) >= 3:
+                        mac, name = parts[1], parts[2]
+                        devices.append((mac, name, True, mac in conn_macs))
+                res = {
+                    "state": "on" if powered else "off",
+                    "powered": powered,
+                    "devices": devices,
+                    "note": f"{len(devices)} paired device(s)",
+                }
+        if not self._stopped:
+            self.loaded.emit(res)
+
+
 class BtWorker(QThread):
     done = pyqtSignal(bool, str)
 
-    def __init__(self, args):
-        super().__init__()
+    def __init__(self, args, parent=None):
+        super().__init__(parent)
         self.args = args
         self._stopped = False
 
@@ -124,7 +230,7 @@ class BtWorker(QThread):
         self._stopped = True
 
     def run(self):
-        out, ok = btctl(*self.args)
+        out, ok = btctl(*self.args, timeout=5)
         if not self._stopped:
             self.done.emit(ok, out)
 
@@ -138,8 +244,10 @@ class BluetoothManager(QWidget):
         apply_app_theme(self)
         self._scan_worker = None
         self._bt_worker = None
+        self._refresh_worker = None
+        self._powered = False
         self._init_ui()
-        self._load_paired()
+        self._refresh_all_async()
 
     def _init_ui(self):
         root = QVBoxLayout(self)
@@ -165,7 +273,6 @@ class BluetoothManager(QWidget):
         self._power_btn.clicked.connect(self._toggle_power)
         status_row.addWidget(self._power_btn)
         root.addLayout(status_row)
-        self._refresh_power()
 
         self._table = QTableWidget()
         self._table.setColumnCount(4)
@@ -200,7 +307,7 @@ class BluetoothManager(QWidget):
         act_row.addWidget(remove_btn)
 
         refresh_btn = make_button("Refresh", variant="secondary", parent=self)
-        refresh_btn.clicked.connect(self._load_paired)
+        refresh_btn.clicked.connect(self._refresh_all_async)
         act_row.addWidget(refresh_btn)
         root.addLayout(act_row)
 
@@ -213,42 +320,44 @@ class BluetoothManager(QWidget):
         self._status.setObjectName("MutedLabel")
         root.addWidget(self._status)
 
-    def _refresh_power(self):
-        out, _ = btctl("show")
-        if "Powered: yes" in out:
+    def _refresh_all_async(self):
+        if self._refresh_worker is not None and self._refresh_worker.isRunning():
+            return
+        w = RefreshWorker(parent=self)
+        w.loaded.connect(self._apply_refresh_state)
+        self._refresh_worker = w
+        w.start()
+
+    def _apply_refresh_state(self, data: dict):
+        state = data.get("state", "no_adapter")
+        self._powered = bool(data.get("powered"))
+        if state == "on":
             self._power_label.setText("Bluetooth: ON")
             self._power_label.setStyleSheet(f"color: {COLORS['success']}; font-weight: bold;")
             self._power_btn.setText("Turn Off")
-        else:
+            self._power_btn.setEnabled(True)
+        elif state == "off":
             self._power_label.setText("Bluetooth: OFF")
             self._power_label.setStyleSheet(f"color: {COLORS['danger']}; font-weight: bold;")
             self._power_btn.setText("Turn On")
+            self._power_btn.setEnabled(True)
+        else:
+            self._power_label.setText("Bluetooth: NO ADAPTER" if state == "no_adapter" else f"Bluetooth: {state.upper()}")
+            self._power_label.setStyleSheet(f"color: {COLORS['text_muted']}; font-weight: bold;")
+            self._power_btn.setText("Unavailable")
+            self._power_btn.setEnabled(False)
+
+        self._table.setRowCount(0)
+        for mac, name, paired, conn in data.get("devices", []):
+            self._add_row(mac, name, paired=paired, connected=conn)
+        self._status.setText(data.get("note", "Ready"))
 
     def _toggle_power(self):
-        out, _ = btctl("show")
-        if "Powered: yes" in out:
-            btctl("power", "off")
-        else:
-            btctl("power", "on")
-        self._refresh_power()
+        action = "off" if self._powered else "on"
+        self._run_bt(["power", action], f"Turning Bluetooth {action}...")
 
     def _load_paired(self):
-        self._table.setRowCount(0)
-        paired_out, _ = btctl("devices", "Paired")
-        connected_out, _ = btctl("devices", "Connected")
-        connected_macs = set()
-        for line in connected_out.splitlines():
-            parts = line.split()
-            if len(parts) >= 2:
-                connected_macs.add(parts[1])
-
-        for line in paired_out.splitlines():
-            parts = line.split(None, 2)
-            if len(parts) < 3:
-                continue
-            mac, name = parts[1], parts[2]
-            self._add_row(mac, name, paired=True, connected=mac in connected_macs)
-        self._status.setText(f"{self._table.rowCount()} paired device(s)")
+        self._refresh_all_async()
 
     def _add_row(self, mac, name, paired=False, connected=False):
         for row in range(self._table.rowCount()):
@@ -323,7 +432,7 @@ class BluetoothManager(QWidget):
             return
         self._progress.setVisible(True)
         self._status.setText(msg)
-        w = BtWorker(args)
+        w = BtWorker(args, parent=self)
         w.done.connect(self._bt_done)
         w.start()
         self._bt_worker = w
@@ -336,12 +445,25 @@ class BluetoothManager(QWidget):
         self._load_paired()
 
     def closeEvent(self, event):
-        for w in (self._scan_worker, self._bt_worker):
-            if w is not None:
+        workers = [self._scan_worker, self._bt_worker, self._refresh_worker]
+        for w in workers:
+            if w is not None and hasattr(w, "stop"):
                 w.stop()
-        for w in (self._scan_worker, self._bt_worker):
+        for w in workers:
             if w is not None and w.isRunning():
-                w.wait(2500)
+                if not w.wait(2500) and w.isRunning():
+                    try:
+                        w.setParent(None)
+                    except Exception:
+                        pass
+                    _ORPHAN_BT_WORKERS.append(w)
+                    try:
+                        w.finished.connect(
+                            lambda _w=w: _ORPHAN_BT_WORKERS.remove(_w)
+                            if _w in _ORPHAN_BT_WORKERS else None
+                        )
+                    except Exception:
+                        pass
         event.accept()
 
 

@@ -412,6 +412,56 @@ test_login_greeter() {
     fi
 }
 
+# Test 16: Firewall and auto-update service hardening
+test_firewall_and_autoupdate_hardening() {
+    log_info "--- Test: Firewall and auto-update service hardening ---"
+    local fw_script="$WORKDIR/system_scripts/vp-firewall.sh"
+    local au_unit="$WORKDIR/config/systemd/system/vp-autoupdate.service"
+    local issues=0
+
+    if [ ! -f "$fw_script" ]; then
+        log_error "Missing: system_scripts/vp-firewall.sh"
+        issues=$((issues + 1))
+    else
+        if ! grep -q "/usr/share/ufw" "$fw_script" || ! grep -q "user\.rules" "$fw_script" || ! grep -q "user6\.rules" "$fw_script"; then
+            log_error "vp-firewall.sh missing /usr/share/ufw fallback restoration for user.rules/user6.rules"
+            issues=$((issues + 1))
+        fi
+        if ! grep -qF -- "grep -qF --" "$fw_script"; then
+            log_error "vp-firewall.sh missing fixed-string grep -qF -- guard"
+            issues=$((issues + 1))
+        fi
+        if grep -E "ufw --force enable.*\|\|[[:space:]]*true" "$fw_script" >/dev/null 2>&1; then
+            log_error "vp-firewall.sh still suppresses ufw --force enable failures with || true"
+            issues=$((issues + 1))
+        fi
+    fi
+
+    if [ ! -f "$au_unit" ]; then
+        log_error "Missing: config/systemd/system/vp-autoupdate.service"
+        issues=$((issues + 1))
+    else
+        if grep -q "~@privileged" "$au_unit"; then
+            log_error "vp-autoupdate.service still blocks @privileged syscalls (~@privileged)"
+            issues=$((issues + 1))
+        fi
+        if grep -q "RestrictSUIDSGID=true" "$au_unit"; then
+            log_error "vp-autoupdate.service still enforces RestrictSUIDSGID=true"
+            issues=$((issues + 1))
+        fi
+        if ! grep -qF "ConditionPathExists=!/run/live/medium" "$au_unit"; then
+            log_error "vp-autoupdate.service missing Live ISO ConditionPathExists=!/run/live/medium guard"
+            issues=$((issues + 1))
+        fi
+    fi
+
+    if [ "$issues" -eq 0 ]; then
+        record_result "Firewall and auto-update hardening checks pass" PASS
+    else
+        record_result "Firewall and auto-update hardening checks pass" FAIL
+    fi
+}
+
 main() {
     log_info "============================================"
     log_info "  Vice OS Validation Integration Test Suite"
@@ -433,6 +483,7 @@ main() {
     test_wayland_session
     test_arm64_rpi_boot
     test_login_greeter
+    test_firewall_and_autoupdate_hardening
 
     echo ""
     log_info "============================================"

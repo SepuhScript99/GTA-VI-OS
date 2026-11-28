@@ -804,7 +804,7 @@
       "description": "Graphical disk partition manager for resizing, creating, formatting, and checking volumes",
       "category": "Files & Disk",
       "package": "gparted",
-      "exec": "gparted",
+      "exec": "/usr/sbin/gparted",
       "terminal": false,
       "gta_themed": false,
       "icon_glyph": "disk"

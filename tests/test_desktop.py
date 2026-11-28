@@ -1394,5 +1394,321 @@ class TestLeonidaOverhaulAndTimesync(unittest.TestCase):
         self.assertNotIn("grep -q", val_iso_code)
 
 
+class TestSettingsPagesSecurityAndValidation(unittest.TestCase):
+    """Validates credential piping, mount validation, cron/autostart sanitization in vice_settings_pages."""
+
+    @staticmethod
+    def _run_with_pages_module(fn):
+        import importlib
+        try:
+            mod = importlib.import_module("vice_settings_pages")
+        except ImportError:
+            qt_pkg = types.ModuleType("PyQt5")
+            qt_core = types.ModuleType("PyQt5.QtCore")
+            qt_gui = types.ModuleType("PyQt5.QtGui")
+            qt_widgets = types.ModuleType("PyQt5.QtWidgets")
+            qt_core.Qt = type("Qt", (), {})
+            qt_core.QSize = type("QSize", (), {})
+            qt_core.QPoint = type("QPoint", (), {})
+            qt_core.QRect = type("QRect", (), {})
+            qt_core.QThread = type("QThread", (), {})
+            qt_core.QTimer = type("QTimer", (), {})
+            qt_core.pyqtSignal = lambda *a, **k: None
+            for name in ("QBrush", "QColor", "QFont", "QIcon", "QPixmap"):
+                setattr(qt_gui, name, type(name, (), {}))
+            for name in (
+                "QAbstractItemView", "QApplication", "QCheckBox", "QComboBox",
+                "QDialog", "QDialogButtonBox", "QFileDialog", "QFormLayout",
+                "QFrame", "QGridLayout", "QGroupBox", "QHBoxLayout", "QHeaderView",
+                "QLabel", "QLayout", "QLineEdit", "QListWidget", "QListWidgetItem",
+                "QMessageBox", "QPlainTextEdit", "QProgressBar", "QPushButton",
+                "QScrollArea", "QSizePolicy", "QSlider", "QSpinBox",
+                "QTableWidget", "QTableWidgetItem", "QVBoxLayout", "QWidget",
+            ):
+                setattr(qt_widgets, name, type(name, (), {}))
+            qt_pkg.QtCore = qt_core
+            qt_pkg.QtGui = qt_gui
+            qt_pkg.QtWidgets = qt_widgets
+            with patch.dict(sys.modules, {
+                "PyQt5": qt_pkg,
+                "PyQt5.QtCore": qt_core,
+                "PyQt5.QtGui": qt_gui,
+                "PyQt5.QtWidgets": qt_widgets,
+            }):
+                sys.modules.pop("vice_theme", None)
+                sys.modules.pop("vice_settings_pages", None)
+                try:
+                    mod = importlib.import_module("vice_settings_pages")
+                    return fn(mod)
+                finally:
+                    sys.modules.pop("vice_settings_pages", None)
+                    sys.modules.pop("vice_theme", None)
+        return fn(mod)
+
+    def test_create_user_pipes_password_via_stdin_never_argv(self):
+        def _check(mod):
+            script, input_data = mod._build_create_user_request("alice", "S3cr3t!Pass:1", True)
+            self.assertEqual(script, "useradd -m -s /bin/bash alice && usermod -aG sudo alice && chpasswd")
+            self.assertEqual(input_data, "alice:S3cr3t!Pass:1\n")
+            self.assertNotIn("S3cr3t!Pass:1", script)
+            self.assertNotIn("printf", script)
+
+            script_no_pw, data_no_pw = mod._build_create_user_request("bob", "", False)
+            self.assertEqual(script_no_pw, "useradd -m -s /bin/bash bob")
+            self.assertIsNone(data_no_pw)
+
+            for bad_user in ("", "Root", "bad user", "a:b", "alice;id"):
+                with self.assertRaises(ValueError):
+                    mod._build_create_user_request(bad_user, "validpw", False)
+
+            for bad_pw in ("pw\nroot:hacked", "pw\rhacked", "pw\0null"):
+                with self.assertRaises(ValueError):
+                    mod._build_create_user_request("alice", bad_pw, False)
+
+        self._run_with_pages_module(_check)
+
+    def test_validate_chpasswd_input_rejects_control_chars_and_bad_users(self):
+        def _check(mod):
+            self.assertEqual(mod._validate_chpasswd_input("vice", "p@ss:word"), "vice:p@ss:word\n")
+            self.assertEqual(mod._validate_chpasswd_input("first.last", "ok"), "first.last:ok\n")
+            for bad_user, bad_pw in (
+                ("", "ok"),
+                ("bad:user", "ok"),
+                ("vice", ""),
+                ("vice", "pw\nroot:evil"),
+                ("vice", "pw\revil"),
+                ("vice", "pw\0evil"),
+            ):
+                with self.assertRaises(ValueError):
+                    mod._validate_chpasswd_input(bad_user, bad_pw)
+
+        self._run_with_pages_module(_check)
+
+    def test_network_mount_command_validation_and_quoting(self):
+        def _check(mod):
+            with patch.object(mod, "_priv_cmd", side_effect=lambda c: c):
+                cmd = mod._build_network_mount_command("cifs", "//10.0.0.5/my share", "/mnt/shares/my share")
+            self.assertEqual(cmd[:2], ["bash", "-c"])
+            self.assertIn("mkdir -p '/mnt/shares/my share'", cmd[2])
+            self.assertIn("mount -t cifs '//10.0.0.5/my share' '/mnt/shares/my share'", cmd[2])
+
+            for bad_args in (
+                ("ext4", "//host/share", "/mnt/shares/a"),
+                ("cifs; id", "//host/share", "/mnt/shares/a"),
+                ("nfs", "", "/mnt/shares/a"),
+                ("nfs", "//host/share\nid", "/mnt/shares/a"),
+                ("cifs", "//host/share", "relative/path"),
+                ("cifs", "//host/share", "/mnt/shares/a\nid"),
+            ):
+                with self.assertRaises(ValueError):
+                    mod._build_network_mount_command(*bad_args)
+
+        self._run_with_pages_module(_check)
+
+    def test_cron_and_autostart_sanitization(self):
+        def _check(mod):
+            self.assertEqual(
+                mod._validate_cron_entry("  0  */2 *  * * ", "/usr/local/bin/backup.sh"),
+                ("0 */2 * * *", "/usr/local/bin/backup.sh"),
+            )
+            self.assertEqual(
+                mod._validate_cron_entry("@DAILY", "echo ok"),
+                ("@daily", "echo ok"),
+            )
+            for bad_sched, bad_cmd in (
+                ("", "echo ok"),
+                ("0 * * * *", ""),
+                ("* *", "echo ok"),
+                ("@badmacro", "echo ok"),
+                ("0 * * * *\n* * * * * evil", "echo ok"),
+                ("0 * * * *", "echo ok\n* * * * * evil"),
+            ):
+                with self.assertRaises(ValueError):
+                    mod._validate_cron_entry(bad_sched, bad_cmd)
+
+            entry = mod._format_autostart_desktop("My\nApp", "xterm\r\nHidden=true")
+            lines = entry.splitlines()
+            self.assertEqual(lines, [
+                "[Desktop Entry]",
+                "Type=Application",
+                "Name=My App",
+                "Exec=xterm Hidden=true",
+                "X-GNOME-Autostart-enabled=true",
+            ])
+            with self.assertRaises(ValueError):
+                mod._format_autostart_desktop("   ", "xterm")
+
+        self._run_with_pages_module(_check)
+
+    def test_scoped_container_stylesheets_no_unscoped_transparent(self):
+        scoped_expectations = (
+            ("vice_settings_pages.py", "QWidget#SettingsBodyHost { background: transparent; }"),
+            ("vice_tool_hub.py", "QWidget#HubCatsHost { background: transparent; }"),
+            ("vice_tool_hub.py", "QWidget#HubCardsHost { background: transparent; }"),
+            ("vice_launcher.py", "QWidget#LauncherCatsHost { background: transparent; }"),
+            ("vice_launcher.py", "QWidget#LauncherGridHost { background: transparent; }"),
+            ("vice_tool_cheatsheets.py", "QWidget#CheatsheetCatsHost { background: transparent; }"),
+            ("vice_tool_cyber_deck.py", "QWidget#YaraRowHost { background: transparent; }"),
+        )
+        for fname, expected in scoped_expectations:
+            with open(os.path.join(DESKTOP_DIR, fname), "r", encoding="utf-8") as fp:
+                code = fp.read()
+            self.assertIn(expected, code, f"{fname} missing scoped container selector {expected}")
+            self.assertNotIn(
+                '.setStyleSheet("background: transparent;")',
+                code,
+                f"{fname} still contains unscoped container background:transparent stylesheet",
+            )
+
+    def test_no_double_ampersand_qlabels_or_unescaped_groupboxes(self):
+        with open(os.path.join(DESKTOP_DIR, "vice_settings_pages.py"), "r", encoding="utf-8") as fp:
+            pages_code = fp.read()
+
+        tree = ast.parse(pages_code, filename="vice_settings_pages.py")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                if node.func.id == "QGroupBox" and node.args and isinstance(node.args[0], ast.Constant):
+                    val = str(node.args[0].value)
+                    if "&" in val:
+                        self.assertIn("&&", val, f"QGroupBox title has single '&' mnemonic bug: {val!r}")
+                elif node.func.id == "_make_btn" and node.args and isinstance(node.args[0], ast.Constant):
+                    val = str(node.args[0].value)
+                    self.assertNotIn("&&", val, f"_make_btn already escapes '&': {val!r}")
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Attribute) and func.attr == "__init__" and node.args:
+                    first_arg = node.args[0]
+                    if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                        self.assertNotIn(
+                            "&&", first_arg.value,
+                            f"Page QLabel title contains literal '&&': {first_arg.value!r}",
+                        )
+
+        for fname in ("vice_tool_turbo.py", "vice_tool_payload_lab.py"):
+            with open(os.path.join(DESKTOP_DIR, fname), "r", encoding="utf-8") as fp:
+                mod_tree = ast.parse(fp.read(), filename=fname)
+            for node in ast.walk(mod_tree):
+                if isinstance(node, ast.Call):
+                    fn_name = (
+                        node.func.id if isinstance(node.func, ast.Name)
+                        else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+                    )
+                    if fn_name in ("_make_meter_card", "QLabel", "make_card") and node.args:
+                        if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                            self.assertNotIn("&&", node.args[0].value, f"{fname} label contains literal '&&': {node.args[0].value!r}")
+                    for kw in node.keywords:
+                        if kw.arg == "title" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                            self.assertNotIn("&&", kw.value.value, f"{fname} card title contains '&&': {kw.value.value!r}")
+
+    @staticmethod
+    def _import_with_qt_stubs(mod_name: str):
+        import importlib
+        with patch.object(sys, "path", [DESKTOP_DIR, LIB_DIR] + sys.path):
+            try:
+                return importlib.import_module(mod_name), False
+            except ImportError:
+                qt_pkg = types.ModuleType("PyQt5")
+                qt_core = types.ModuleType("PyQt5.QtCore")
+                qt_gui = types.ModuleType("PyQt5.QtGui")
+                qt_widgets = types.ModuleType("PyQt5.QtWidgets")
+                for cname in ("Qt", "QSize", "QPoint", "QRect", "QThread", "QTimer", "QProcess"):
+                    setattr(qt_core, cname, type(cname, (), {}))
+                qt_core.pyqtSignal = lambda *a, **k: None
+                for gname in ("QBrush", "QColor", "QCursor", "QFont", "QFontMetrics", "QIcon", "QKeySequence", "QPixmap"):
+                    setattr(qt_gui, gname, type(gname, (), {}))
+                for wname in (
+                    "QAbstractItemView", "QApplication", "QFrame", "QGridLayout",
+                    "QHBoxLayout", "QHeaderView", "QLabel", "QLayout", "QLineEdit",
+                    "QMessageBox", "QProgressBar", "QPushButton", "QScrollArea",
+                    "QShortcut", "QSizePolicy", "QTableWidget", "QTableWidgetItem",
+                    "QVBoxLayout", "QWidget",
+                ):
+                    setattr(qt_widgets, wname, type(wname, (), {}))
+                qt_pkg.QtCore = qt_core
+                qt_pkg.QtGui = qt_gui
+                qt_pkg.QtWidgets = qt_widgets
+                with patch.dict(sys.modules, {
+                    "PyQt5": qt_pkg,
+                    "PyQt5.QtCore": qt_core,
+                    "PyQt5.QtGui": qt_gui,
+                    "PyQt5.QtWidgets": qt_widgets,
+                }):
+                    sys.modules.pop("vice_theme", None)
+                    sys.modules.pop(mod_name, None)
+                    mod = importlib.import_module(mod_name)
+                    return mod, True
+
+    def test_launcher_category_priority_and_native_classification(self):
+        mod, stubbed = self._import_with_qt_stubs("vice_launcher")
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with open(os.path.join(tmpdir, "vice-tool-sqlmap.desktop"), "w", encoding="utf-8") as fp:
+                    fp.write(
+                        "[Desktop Entry]\n"
+                        "Type=Application\n"
+                        "Name=SQLMap\n"
+                        "Exec=vice-run-tool SQLMap sqlmap\n"
+                        "Categories=System;Security;\n"
+                    )
+                with open(os.path.join(tmpdir, "vice-tool-radio.desktop"), "w", encoding="utf-8") as fp:
+                    fp.write(
+                        "[Desktop Entry]\n"
+                        "Type=Application\n"
+                        "Name=Leonida FM Radio\n"
+                        "Exec=python3 /opt/vice-os/vice_tool_radio.py\n"
+                        "Categories=AudioVideo;Audio;\n"
+                    )
+                apps = mod.discover_apps(desktop_app_dirs=[tmpdir], include_vice_scripts=False)
+                by_id = {a["id"]: a for a in apps}
+                self.assertEqual(by_id["vice-tool-sqlmap.desktop"]["category"], "Security")
+                self.assertFalse(by_id["vice-tool-sqlmap.desktop"]["original"])
+                self.assertEqual(by_id["vice-tool-radio.desktop"]["category"], "Multimedia")
+                self.assertTrue(by_id["vice-tool-radio.desktop"]["original"])
+        finally:
+            if stubbed:
+                sys.modules.pop("vice_launcher", None)
+                sys.modules.pop("vice_theme", None)
+
+    def test_bluetooth_no_adapter_short_circuits_without_blocking(self):
+        def _check_pages(mod):
+            with tempfile.TemporaryDirectory() as empty_bt:
+                with patch("shutil.which", return_value="/usr/bin/bluetoothctl"), \
+                     patch("subprocess.Popen") as mock_popen:
+                    ready, reason = mod._bluetooth_preflight(sys_bt_dir=empty_bt)
+            self.assertFalse(ready)
+            self.assertEqual(reason, "no_adapter")
+            mock_popen.assert_not_called()
+
+        self._run_with_pages_module(_check_pages)
+
+        bt_mod, stubbed = self._import_with_qt_stubs("vice_bluetooth_manager")
+        try:
+            with patch("shutil.which", return_value="/usr/bin/bluetoothctl"), \
+                 patch.object(bt_mod, "_bluetooth_adapter_present", return_value=False), \
+                 patch("subprocess.run") as mock_run:
+                out, ok = bt_mod.btctl("show")
+            self.assertFalse(ok)
+            self.assertIn("No Bluetooth", out)
+            mock_run.assert_not_called()
+
+            with open(os.path.join(DESKTOP_DIR, "vice_bluetooth_manager.py"), "r", encoding="utf-8") as fp:
+                bt_src = fp.read()
+            tree = ast.parse(bt_src, filename="vice_bluetooth_manager.py")
+            init_node = next(
+                n for n in ast.walk(tree)
+                if isinstance(n, ast.ClassDef) and n.name == "BluetoothManager"
+            )
+            init_fn = next(n for n in init_node.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+            init_calls = [
+                n.func.id for n in ast.walk(init_fn)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+            ]
+            self.assertNotIn("btctl", init_calls)
+        finally:
+            if stubbed:
+                sys.modules.pop("vice_bluetooth_manager", None)
+                sys.modules.pop("vice_theme", None)
+
+
 if __name__ == "__main__":
     unittest.main()
